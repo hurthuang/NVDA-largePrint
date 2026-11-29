@@ -64,6 +64,10 @@ SCHEMES = [
 	("blackOnYellow", _("Black on yellow"), (255, 255, 0), (0, 0, 0)),
 	("whiteOnBlue", _("White on blue"), (0, 0, 128), (255, 255, 255)),
 ]
+# 自選顏色（字色、底色在 fgColor／bgColor）
+CUSTOM_SCHEME = "custom"
+# 對比低於這個值，存設定前先提醒（WCAG 大字的最低要求是 3:1）
+MIN_CONTRAST = 3.0
 DEFAULT_FACE = "Microsoft JhengHei"
 # 滑鼠移動後幾秒內，大字視窗照滑鼠的位置避開（之後換焦點、移動游標就回到照焦點）
 MOUSE_RECENT = 3.0
@@ -93,6 +97,13 @@ config.conf.spec["largePrint"] = {
 	"structure": "string(default=status)",
 	"candidateDisplay": "string(default=list)",
 	"zhuyin": "boolean(default=False)",
+	# 行距：一行高度是字高的百分之幾（以前固定 115）；字距：每個字後面多空字高的百分之幾
+	"lineSpacing": "integer(default=115, min=100, max=300)",
+	"charSpacing": "integer(default=0, min=0, max=100)",
+	"fgColor": "string(default=#FFFF00)",
+	"bgColor": "string(default=#000000)",
+	# 顯示在哪個螢幕：primary 主螢幕、focus 焦點所在的螢幕、1、2…第幾個螢幕
+	"display": "string(default=primary)",
 }
 
 # ---- 檢查更新（跟作者其他附加元件同一套做法）----
@@ -234,15 +245,118 @@ def conf():
 	return config.conf["largePrint"]
 
 
-def colors():
-	key = conf()["colors"]
+def parseColour(s, default):
+	"""「#RRGGBB」→ (r, g, b)，看不懂就用 default。"""
+	s = (s or "").strip().lstrip("#")
+	if len(s) == 6:
+		try:
+			return tuple(int(s[i : i + 2], 16) for i in (0, 2, 4))
+		except ValueError:
+			pass
+	return default
+
+
+def colourHex(rgb):
+	return "#{:02X}{:02X}{:02X}".format(*rgb)
+
+
+def contrastRatio(a, b):
+	"""兩個顏色的對比（WCAG 2 的算法，1～21）。"""
+
+	def lum(rgb):
+		out = []
+		for v in rgb:
+			v /= 255
+			out.append(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4)
+		return 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]
+
+	hi, lo = sorted((lum(a), lum(b)), reverse=True)
+	return (hi + 0.05) / (lo + 0.05)
+
+
+def schemeColours():
+	"""(底色, 字色)，都是 (r, g, b)。"""
+	c = conf()
+	key = c["colors"]
+	if key == CUSTOM_SCHEME:
+		return parseColour(c["bgColor"], SCHEMES[0][2]), parseColour(c["fgColor"], SCHEMES[0][3])
 	for k, _label, bg, fg in SCHEMES:
 		if k == key:
-			break
-	else:
-		_k, _label, bg, fg = SCHEMES[0]
+			return bg, fg
+	return SCHEMES[0][2], SCHEMES[0][3]
+
+
+def colors():
+	bg, fg = schemeColours()
 	dim = tuple((a + b) // 2 for a, b in zip(bg, fg))
 	return wx.Colour(*bg), wx.Colour(*fg), wx.Colour(*dim)
+
+
+def _primaryDisplay():
+	for i in range(wx.Display.GetCount()):
+		if wx.Display(i).IsPrimary():
+			return i
+	return 0
+
+
+def focusPoint():
+	"""游標（或焦點）在螢幕上的位置 (x, y)，拿不到就 None。"""
+	import api
+	import textInfos
+
+	try:
+		ti = api.getCaretObject().makeTextInfo(textInfos.POSITION_CARET)
+		try:
+			ti.expand(textInfos.UNIT_CHARACTER)
+			rects = ti.boundingRects
+			if rects:
+				r = rects[0]
+				return r.left + r.width // 2, r.top + r.height // 2
+		except Exception:
+			pass
+		p = ti.pointAtStart
+		return p.x, p.y
+	except Exception:
+		pass
+	try:
+		loc = api.getFocusObject().location
+		if loc:
+			return loc.left + loc.width // 2, loc.top + loc.height // 2
+	except Exception:
+		pass
+	return None
+
+
+def displayGeometry():
+	"""大字要放在哪個螢幕（wx.Rect）。設定的螢幕不在了（拔掉外接螢幕）就用主螢幕。"""
+	mode = conf()["display"]
+	idx = -1
+	try:
+		if mode == "focus":
+			pt = (_plugin._recentMouse() if _plugin else None) or focusPoint()
+			if pt:
+				idx = wx.Display.GetFromPoint(wx.Point(*pt))
+		elif mode.isdigit() and 0 < int(mode) <= wx.Display.GetCount():
+			idx = int(mode) - 1
+	except Exception:
+		log.debugWarning("largePrint: 找螢幕失敗", exc_info=True)
+	if idx < 0:
+		idx = _primaryDisplay()
+	return wx.Display(idx).GetGeometry()
+
+
+gdi32 = ctypes.windll.gdi32
+gdi32.SetTextCharacterExtra.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+
+def setCharSpacing(dc, px):
+	"""每個字後面多空 px 像素（GDI 的 SetTextCharacterExtra：量字寬和畫字都算進去，游標、反白跟著對齊）。"""
+	try:
+		hdc = dc.GetHDC()
+		if hdc:
+			gdi32.SetTextCharacterExtra(hdc, int(px))
+	except Exception:
+		log.debugWarning("largePrint: 設定字距失敗", exc_info=True)
 
 
 _PLACEHOLDER_RE = re.compile(r"\{\w*\}|%[sd]")
@@ -508,15 +622,32 @@ class BigTextFrame(wx.Frame):
 		self.margin = 8
 		self.statusH = 0
 		self.fontPx = 0
+		self.charPx = 0
+		self.textH = 0
+		self.geo = None  # 這次放在哪個螢幕
 		self.atTop = False
 		self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
 		self.Bind(wx.EVT_PAINT, self.onPaint)
+		# NVDA 是 PerMonitorV2：視窗搬到縮放比例不同的螢幕（例如主螢幕 125%、外接螢幕 100%），
+		# wx 會照比例改視窗大小，寬度就不滿整個螢幕。改完再設回要的大小。
+		self._wantRect = None
+		self._fontScale = (None, 1.0)  # (量的時候的字高, 畫字時字型要乘的倍數)
+		if hasattr(wx, "EVT_DPI_CHANGED"):
+			self.Bind(wx.EVT_DPI_CHANGED, self._onDpiChanged)
 		hwnd = self.GetHandle()
 		ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
 		ex |= WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE
 		user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex)
 		user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
 		self._alpha = 255
+
+	def _applyRect(self):
+		if self._wantRect:
+			user32.SetWindowPos(self.GetHandle(), HWND_TOPMOST, *self._wantRect, SWP_NOACTIVATE)
+
+	def _onDpiChanged(self, evt):
+		evt.Skip()
+		wx.CallAfter(self._applyRect)
 
 	def _place(self, geo, h):
 		"""依設定決定視窗的 y。"""
@@ -529,7 +660,8 @@ class BigTextFrame(wx.Frame):
 		if _composing() and self._lastY is not None:
 			# 輸入法組字時游標位置不準，視窗留在原地不跳
 			return min(max(top, self._lastY), bottom)
-		mouseY = self.plugin._recentMouseY()
+		mouse = self.plugin._recentMouse()
+		mouseY = mouse[1] if mouse and geo.Contains(wx.Point(*mouse)) else None
 		if mouseY is not None:
 			# 跟隨滑鼠朗讀：避開滑鼠。沒擋到就不動，滑鼠進到視窗範圍才換到另一半（不然會跟著滑鼠跳來跳去）
 			if self._lastY is not None and not (self._lastY <= mouseY < self._lastY + h):
@@ -537,6 +669,11 @@ class BigTextFrame(wx.Frame):
 			self.atTop = mouseY > geo.y + geo.height // 2
 			return top if self.atTop else bottom
 		span = focusSpan()
+		if span and conf()["display"] != "focus":
+			# 大字放在別的螢幕：焦點不在這個螢幕上就不用避開它
+			pt = focusPoint()
+			if pt and not geo.Contains(wx.Point(*pt)):
+				span = None
 		if mode == "follow" and span:
 			fTop, fBottom = span
 			gap = max(4, self.margin // 2)
@@ -575,13 +712,16 @@ class BigTextFrame(wx.Frame):
 		if not text and caret is None:
 			self.Hide()
 			return
-		geo = wx.Display(0).GetGeometry()
+		geo = self.geo = displayGeometry()
 		size = conf()["fontSize"]
 		self.fontPx = size
 		self.margin = margin = max(8, size // 8)
+		self.charPx = size * conf()["charSpacing"] // 100
 		dc = wx.ScreenDC()
 		dc.SetFont(makeFont(size, main=True))
-		self.lineH = int(dc.GetTextExtent("國")[1] * 1.15)
+		setCharSpacing(dc, self.charPx)
+		self.textH = dc.GetTextExtent("國")[1]
+		self.lineH = max(1, self.textH * conf()["lineSpacing"] // 100)
 		compSpan = selSpan = None
 		if isinstance(caret, tuple):
 			parts = caret
@@ -610,6 +750,7 @@ class BigTextFrame(wx.Frame):
 		lines = wrapText(dc, text, geo.width - 2 * margin, keepSpaces=caret is not None)
 		self.statusPx = max(16, size // 3)
 		dc.SetFont(makeFont(self.statusPx))
+		setCharSpacing(dc, 0)  # 狀態列不加字距
 		statusLineH = dc.GetTextExtent("國")[1]
 		maxH = geo.height * conf()["heightPercent"] // 100
 		perPage = max(1, (maxH - 2 * margin - statusLineH) // self.lineH)
@@ -644,7 +785,11 @@ class BigTextFrame(wx.Frame):
 			# 整個視窗（底色和字）一起半透明，看得到後面的畫面
 			user32.SetLayeredWindowAttributes(self.GetHandle(), 0, alpha, LWA_ALPHA)
 			self._alpha = alpha
-		user32.SetWindowPos(self.GetHandle(), HWND_TOPMOST, geo.x, y, geo.width, h, SWP_NOACTIVATE)
+		self._wantRect = (geo.x, y, geo.width, h)
+		self._applyRect()
+		if tuple(self.GetRect()) != self._wantRect:
+			# 搬到縮放比例不同的螢幕時，wx 在 SetWindowPos 裡就照比例改了視窗大小：再設一次
+			self._applyRect()
 		if not self.IsShown():
 			self.ShowWithoutActivating()
 		self.Refresh()
@@ -680,6 +825,27 @@ class BigTextFrame(wx.Frame):
 		if start < c1:
 			dc.DrawText(line[start:c1], m + dc.GetTextExtent(line[:start])[0], y)
 
+	def _paintScale(self, dc):
+		"""畫字時字型要乘的倍數。NVDA 是 PerMonitorV2，wx 在縮放比例跟主螢幕不同的螢幕上畫字時，
+		會照比例把字型縮放（主螢幕 125%、外接 100% 時字只剩 80%），排版卻是照設定的大小量的，
+		字就變小、右邊空一大塊。畫之前量一下字高，跟排版時不一樣就把字型調回來。"""
+		dpi = self.GetDPI().y if hasattr(self, "GetDPI") else 0
+		key = (dpi, self.fontPx, self.textH)
+		if self._fontScale[0] == key:
+			return self._fontScale[1]
+		scale = 1.0
+		try:
+			dc.SetFont(makeFont(self.fontPx, main=True))
+			setCharSpacing(dc, 0)
+			got = dc.GetTextExtent("國")[1]
+			if got and self.textH and abs(got - self.textH) > 1:
+				scale = self.textH / got
+				log.debug("largePrint: font scaled by wx on this display (dpi=%s): measured %s, drawn %s; correcting x%.3f" % (dpi, self.textH, got, scale))
+		except Exception:
+			log.debugWarning("largePrint: 量字高失敗", exc_info=True)
+		self._fontScale = (key, scale)
+		return scale
+
 	def onPaint(self, evt):
 		dc = wx.AutoBufferedPaintDC(self)
 		bg, fg, dim = colors()
@@ -687,8 +853,10 @@ class BigTextFrame(wx.Frame):
 		dc.SetBackground(wx.Brush(bg))
 		dc.Clear()
 		m = self.margin
+		scale = self._paintScale(dc)
 		if self.status or self.info:
-			dc.SetFont(makeFont(self.statusPx))
+			dc.SetFont(makeFont(round(self.statusPx * scale)))
+			setCharSpacing(dc, 0)
 			dc.SetTextForeground(dim)
 			sw = 0
 			if self.status:
@@ -703,8 +871,11 @@ class BigTextFrame(wx.Frame):
 						info = info[:-1]
 					info += "…"
 				dc.DrawText(info, m, m // 2)
-		dc.SetFont(makeFont(self.fontPx, main=True))
+		dc.SetFont(makeFont(round(self.fontPx * scale), main=True))
+		setCharSpacing(dc, self.charPx)
 		dc.SetTextForeground(fg)
+		# 字本身的高度（行距加大時，底線、行尾游標貼著字，不是貼著整行）
+		textBottom = min(self.lineH, self.textH * 115 // 100)
 		y = m + self.statusH
 		for i, line in enumerate(self.pageLines):
 			self._drawRun(dc, line, i, 0, len(line), m, y)
@@ -728,7 +899,7 @@ class BigTextFrame(wx.Frame):
 					th = max(2, self.fontPx // 16)
 					dc.SetPen(wx.TRANSPARENT_PEN)
 					dc.SetBrush(wx.Brush(fg))
-					dc.DrawRectangle(x0, y + self.lineH - th, x1 - x0, th)
+					dc.DrawRectangle(x0, y + textBottom - th, x1 - x0, th)
 			if self.caretPos and self.caretPos[0] == i:
 				# 游標的字：反白（底色、字色對調）；游標在行尾就畫一條直線
 				ci = self.caretPos[1]
@@ -745,7 +916,7 @@ class BigTextFrame(wx.Frame):
 				else:
 					dc.SetPen(wx.TRANSPARENT_PEN)
 					dc.SetBrush(wx.Brush(fg))
-					dc.DrawRectangle(x + 2, y, max(3, self.fontPx // 12), self.lineH)
+					dc.DrawRectangle(x + 2, y, max(3, self.fontPx // 12), textBottom)
 			y += self.lineH
 
 
@@ -758,6 +929,27 @@ class BigTextSettingsPanel(SettingsPanel):
 		self.position = h.addLabeledControl(_("&Position:"), wx.Choice, choices=[label for _k, label in POSITIONS])
 		keys = [k for k, _label in POSITIONS]
 		self.position.SetSelection(keys.index(c["position"]) if c["position"] in keys else 0)
+		# 螢幕：主螢幕、焦點所在的螢幕，再列出現在接著的每個螢幕
+		self.displayKeys = ["primary", "focus"]
+		# Translators: choices of the Display setting
+		labels = [_("Primary display"), _("The display with the focus")]
+		for i in range(wx.Display.GetCount()):
+			d = wx.Display(i)
+			g = d.GetGeometry()
+			# Translators: one display in the Display setting, for example "Display 2 (1920 × 1080)"
+			label = _("Display {n} ({w} × {h})").format(n=i + 1, w=g.width, h=g.height)
+			if d.IsPrimary():
+				# Translators: added after the primary display in the Display setting
+				label += _(", primary")
+			self.displayKeys.append(str(i + 1))
+			labels.append(label)
+		if c["display"] not in self.displayKeys:
+			# 設定的螢幕現在沒接著：保留在清單裡，不然一存設定就被改掉
+			self.displayKeys.append(c["display"])
+			# Translators: a display in the Display setting that is not connected now
+			labels.append(_("Display {n} (not connected)").format(n=c["display"]))
+		self.display = h.addLabeledControl(_("&Display:"), wx.Choice, choices=labels)
+		self.display.SetSelection(self.displayKeys.index(c["display"]))
 		self.height = h.addLabeledControl(
 			_("Maximum &height (percent of the screen):"), nvdaControls.SelectOnFocusSpinCtrl,
 			min=20, max=100, initial=c["heightPercent"],
@@ -765,6 +957,16 @@ class BigTextSettingsPanel(SettingsPanel):
 		self.size = h.addLabeledControl(
 			_("Text &size (pixels):"), nvdaControls.SelectOnFocusSpinCtrl,
 			min=16, max=800, initial=c["fontSize"],
+		)
+		# Translators: setting; height of a line as a percentage of the text height (115 was the fixed value before)
+		self.lineSpacing = h.addLabeledControl(
+			_("&Line spacing (percent of the text height):"), nvdaControls.SelectOnFocusSpinCtrl,
+			min=100, max=300, initial=c["lineSpacing"],
+		)
+		# Translators: setting; extra space after each character as a percentage of the text size
+		self.charSpacing = h.addLabeledControl(
+			_("Ch&aracter spacing (percent of the text size):"), nvdaControls.SelectOnFocusSpinCtrl,
+			min=0, max=100, initial=c["charSpacing"],
 		)
 		faces = sorted({f for f in wx.FontEnumerator.GetFacenames() if not f.startswith("@")}, key=str.lower)
 		if c["fontFace"] not in faces:
@@ -777,9 +979,23 @@ class BigTextSettingsPanel(SettingsPanel):
 		# Translators: setting; when on, Chinese characters are drawn with Zhuyin (Bopomofo) beside them using the bundled font
 		self.zhuyin = h.addItem(wx.CheckBox(self, label=_("Show &Zhuyin (Bopomofo) beside Chinese characters")))
 		self.zhuyin.SetValue(c["zhuyin"])
-		self.scheme = h.addLabeledControl(_("&Colors:"), wx.Choice, choices=[s[1] for s in SCHEMES])
-		skeys = [s[0] for s in SCHEMES]
+		# Translators: the last choice of the Colors setting; the text and background colors below are used
+		self.scheme = h.addLabeledControl(_("&Colors:"), wx.Choice, choices=[s[1] for s in SCHEMES] + [_("Custom")])
+		skeys = [s[0] for s in SCHEMES] + [CUSTOM_SCHEME]
 		self.scheme.SetSelection(skeys.index(c["colors"]) if c["colors"] in skeys else 0)
+		self.scheme.Bind(wx.EVT_CHOICE, lambda evt: self._updateCustomColours())
+		# 一般按鈕，按鈕上寫「自選字色：#FFFF00」，螢幕報讀念得出現在的顏色；按下去開 Windows 的色彩對話框
+		# （guiHelper.addLabeledControl 不支援 wx.ColourPickerCtrl，設定頁會開不起來）
+		self._colours = {
+			"fg": parseColour(c["fgColor"], SCHEMES[0][3]),
+			"bg": parseColour(c["bgColor"], SCHEMES[0][2]),
+		}
+		self.fgColour = h.addItem(wx.Button(self))
+		self.fgColour.Bind(wx.EVT_BUTTON, lambda evt: self._pickColour("fg"))
+		self.bgColour = h.addItem(wx.Button(self))
+		self.bgColour.Bind(wx.EVT_BUTTON, lambda evt: self._pickColour("bg"))
+		self._labelColourButtons()
+		self._updateCustomColours()
 		self.opacity = h.addLabeledControl(
 			_("Opaci&ty (percent, 100 = opaque):"), nvdaControls.SelectOnFocusSpinCtrl,
 			min=50, max=100, initial=c["opacity"],
@@ -804,13 +1020,70 @@ class BigTextSettingsPanel(SettingsPanel):
 		updateButton = h.addItem(wx.Button(self, label=_("Check for &updates")))
 		updateButton.Bind(wx.EVT_BUTTON, lambda evt: checkForUpdate(silent=False))
 
+	def _isCustom(self):
+		return self.scheme.GetSelection() == len(SCHEMES)
+
+	def _updateCustomColours(self):
+		on = self._isCustom()
+		self.fgColour.Enable(on)
+		self.bgColour.Enable(on)
+
+	def _labelColourButtons(self):
+		# Translators: button; {colour} is the current custom text color, like #FFFF00
+		self.fgColour.SetLabel(_("Custom te&xt color: {colour}").format(colour=colourHex(self._colours["fg"])))
+		# Translators: button; {colour} is the current custom background color, like #000000
+		self.bgColour.SetLabel(_("Custom backgrou&nd color: {colour}").format(colour=colourHex(self._colours["bg"])))
+
+	def _pickColour(self, which):
+		data = wx.ColourData()
+		data.SetChooseFull(True)
+		data.SetColour(wx.Colour(*self._colours[which]))
+		with wx.ColourDialog(self, data) as dlg:
+			if dlg.ShowModal() != wx.ID_OK:
+				return
+			# 一定要在對話框還在的時候抄成數字：GetColour() 傳回的是對話框裡的物件，
+			# 離開 with 對話框刪掉後再讀會讀到已經釋放的記憶體，NVDA 直接當掉
+			col = dlg.GetColourData().GetColour()
+			rgb = (col.Red(), col.Green(), col.Blue())
+		self._colours[which] = rgb
+		self._labelColourButtons()
+		self.Layout()
+
+	def _pickedColours(self):
+		return self._colours["fg"], self._colours["bg"]
+
+	def isValid(self):
+		if not self._isCustom():
+			return True
+		fg, bg = self._pickedColours()
+		ratio = contrastRatio(fg, bg)
+		if ratio >= MIN_CONTRAST:
+			return True
+		answer = gui.messageBox(
+			# Translators: asked when saving custom colors whose contrast is low; {ratio} is like 2.1
+			_(
+				"The custom text and background colors have low contrast ({ratio}:1; at least 3:1 is recommended), "
+				"so the large print may be hard to read. Save them anyway?"
+			).format(ratio=f"{ratio:.1f}"),
+			CATEGORY,
+			wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+			self,
+		)
+		return answer == wx.YES
+
 	def onSave(self):
 		c = conf()
 		c["position"] = POSITIONS[self.position.GetSelection()][0]
+		c["display"] = self.displayKeys[self.display.GetSelection()]
+		c["lineSpacing"] = self.lineSpacing.GetValue()
+		c["charSpacing"] = self.charSpacing.GetValue()
+		fg, bg = self._pickedColours()
+		c["fgColor"] = colourHex(fg)
+		c["bgColor"] = colourHex(bg)
 		c["heightPercent"] = self.height.GetValue()
 		c["fontSize"] = self.size.GetValue()
 		c["fontFace"] = self.faces[self.face.GetSelection()]
-		c["colors"] = SCHEMES[self.scheme.GetSelection()][0]
+		c["colors"] = CUSTOM_SCHEME if self._isCustom() else SCHEMES[self.scheme.GetSelection()][0]
 		c["bold"] = self.bold.GetValue()
 		c["zhuyin"] = self.zhuyin.GetValue()
 		if c["zhuyin"]:
@@ -858,7 +1131,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._editLine = None  # 最近一次顯示的編輯區那一行 (文字, 游標)，選字時放在上面
 		self._candEntry = False  # 最新一句是選字的顯示
 		self._focusAt = 0.0
-		self._mouseY = None  # 跟隨滑鼠朗讀：最近一次滑鼠的 y
+		self._mouseX = self._mouseY = None  # 跟隨滑鼠朗讀：最近一次滑鼠的位置
 		self._mouseAt = 0.0
 		self._inMouse = False  # 正在處理滑鼠移動（這時念的字是滑鼠指到的）
 		self._rawMouse = False
@@ -970,6 +1243,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def terminate(self):
 		global _plugin
 		pre_speech.unregister(self.onPreSpeech)
+		# 大字開著時重新載入外掛或停用附加元件：把暫停的放大鏡開回來
+		self._resumeMagnifier()
 		if self._lineTimer:
 			self._lineTimer.Stop()
 			self._lineTimer = None
@@ -1289,24 +1564,24 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			nextHandler()
 		finally:
 			self._inMouse = False
-		self._mouseY = y
+		self._mouseX, self._mouseY = x, y
 		self._mouseAt = time.time()
 		# 滑鼠移進大字視窗：馬上換邊，不要擋住滑鼠指的地方
 		frame = self.frame
 		if not (self.shown and frame and frame.IsShown()) or conf()["position"] not in ("auto", "follow"):
 			return
 		r = frame.GetRect()
-		if not (r.y <= y < r.y + r.height):
+		if not r.Contains(wx.Point(x, y)):
 			return
-		geo = wx.Display(0).GetGeometry()
+		geo = frame.geo or displayGeometry()
 		if frame.atTop == (y > geo.y + geo.height // 2) and frame._lastY in (geo.y, geo.y + geo.height - r.height):
 			return  # 已經在另一半了（視窗很高時兩邊都會擋到），不用每動一下就重排
 		frame.update()
 
-	def _recentMouseY(self):
-		"""最近在用滑鼠（剛移動過、之後沒有換焦點或移動游標）就傳回滑鼠的 y，不然 None。"""
+	def _recentMouse(self):
+		"""最近在用滑鼠（剛移動過、之後沒有換焦點或移動游標）就傳回滑鼠的 (x, y)，不然 None。"""
 		if self._mouseY is not None and time.time() - self._mouseAt < MOUSE_RECENT:
-			return self._mouseY
+			return self._mouseX, self._mouseY
 		return None
 
 	def event_typedCharacter(self, obj, nextHandler, ch):

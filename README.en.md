@@ -52,11 +52,15 @@ NVDA menu → Preferences → Settings → **Large Print**:
    * **Automatic** (default): at the top when the focus is in the lower half of the screen, and at the bottom otherwise.
    * **Follow the focus**: just below the focused line, or above it if there is no room below.
    * **Always at the top**, **Always at the bottom**.
+   * **Display**: the primary display (default), the display with the focus, or a particular display (such as an external monitor or interactive whiteboard in class). If that display is disconnected, the primary display is used.
 2. **Maximum height (percent of the screen)**: the window never grows taller than this; longer text is split into pages.
 3. **Text size (pixels)**.
+   * **Line spacing**: the height of a line as a percentage of the text height (100 to 300, default 115). Larger values make it easier not to lose your place.
+   * **Character spacing**: extra space after each character, as a percentage of the text size (0 to 100, default 0). Useful when crowded characters are hard to tell apart.
 4. **Font**: Microsoft JhengHei by default. **Bold** can be turned on.
    * **Show Zhuyin (Bopomofo) beside Chinese characters** (off by default): the large print uses the bundled Zhuyin font (the status line does not).
-5. **Colors**: yellow on black (default), white on black, green on black, black on white, black on yellow, white on blue.
+5. **Colors**: yellow on black (default), white on black, green on black, black on white, black on yellow, white on blue, or **Custom**.
+   * **Custom text color**, **Custom background color**: available when Colors is Custom. The button shows the current color (such as #FFFF00) and opens the Windows color dialog. If the contrast is below 3:1, you are asked before the settings are saved.
    * **Opacity**: 50 to 100 (default 80; 100 is fully opaque). Lower values let you see the screen behind the window; the text fades along with the background.
 6. **Heading levels, table rows and columns and other position information**: in the status line (default), hidden, or with the content.
 7. **While choosing IME candidates, show**:
@@ -83,7 +87,6 @@ After NVDA starts, the add-on checks GitHub once in the background for a newer v
 
 ## Known limitations
 
-* Only the primary display is used.
 * Windows Magnifier is not paused; if it is on, it magnifies the large print too.
 * If you go back to an earlier sentence during say all, say all does not continue from there.
 

@@ -161,3 +161,39 @@ msgstr "往前（上一頁，到第一頁再到上一句）"
 
 msgid "Large Print: next page, or the next item on the last page"
 msgstr "往後（下一頁，到最後一頁再到下一句）"
+
+msgid "&Display:"
+msgstr "螢幕(&D)："
+
+msgid "Primary display"
+msgstr "主螢幕"
+
+msgid "The display with the focus"
+msgstr "焦點所在的螢幕"
+
+msgid "Display {n} ({w} × {h})"
+msgstr "螢幕 {n}（{w} × {h}）"
+
+msgid ", primary"
+msgstr "，主螢幕"
+
+msgid "Display {n} (not connected)"
+msgstr "螢幕 {n}（現在沒接）"
+
+msgid "&Line spacing (percent of the text height):"
+msgstr "行距（字高的百分之幾）(&L)："
+
+msgid "Ch&aracter spacing (percent of the text size):"
+msgstr "字距（字大小的百分之幾）(&A)："
+
+msgid "Custom"
+msgstr "自選"
+
+msgid "Custom te&xt color: {colour}"
+msgstr "自選字色(&X)：{colour}"
+
+msgid "Custom backgrou&nd color: {colour}"
+msgstr "自選底色(&N)：{colour}"
+
+msgid "The custom text and background colors have low contrast ({ratio}:1; at least 3:1 is recommended), so the large print may be hard to read. Save them anyway?"
+msgstr "自選的字色和底色對比太低（{ratio}:1，建議至少 3:1），大字可能不容易看清楚。還是要儲存嗎？"
