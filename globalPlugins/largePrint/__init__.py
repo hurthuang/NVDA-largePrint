@@ -871,22 +871,33 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			log.debugWarning("largePrint: 角色狀態清單建立失敗", exc_info=True)
 			self._noiseWords, self._noiseRe = set(), re.compile(r"(?!)")
 
+		# 下面替換了 NVDA 的三個地方。關掉時只有「現在掛著的還是自己的」才換回去；
+		# 別的附加元件在後面又包了一層的話不動它，自己那層改成直接轉交（_active=False）。
+		self._active = True
+
 		# NVDA 的提示訊息不收進大字
 		self._origUiMessage = ui.message
 
 		def message(*args, **kwargs):
+			if not self._active:
+				return self._origUiMessage(*args, **kwargs)
 			self._suppress += 1
 			try:
 				return self._origUiMessage(*args, **kwargs)
 			finally:
 				self._suppress -= 1
 
+		self._uiMessageWrapper = message
 		ui.message = message
 
 		# 在所有 filter（含 WorldVoice 套語音字典）之前抄下原文
+		# _prevApply：替換前物件上自己的 apply（別的附加元件先換過的話是它的；沒有是 None）
+		self._prevApply = filter_speechSequence.__dict__.get("apply")
 		self._origApply = filter_speechSequence.apply
 
 		def apply(value, **kwargs):
+			if not self._active:
+				return self._origApply(value, **kwargs)
 			if not isinstance(value, list):
 				value = list(value)
 			if not self._suppress:
@@ -896,6 +907,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					log.debugWarning("largePrint: 分段失敗", exc_info=True)
 			return self._origApply(value, **kwargs)
 
+		self._applyWrapper = apply
 		try:
 			filter_speechSequence.apply = apply
 		except Exception:
@@ -908,7 +920,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 		def speechEffect(gesture):
 			try:
-				if self.shown:
+				if self._active and self.shown:
 					if self._quietIds.intersection(gesture.normalizedIdentifiers):
 						return None
 					# NVDA+Shift+翻頁：按下 NVDA 鍵、Shift 時先不停語音，等後面的鍵決定
@@ -919,8 +931,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				pass
 			return origProp.fget(gesture)
 
+		self._speechEffectProp = property(speechEffect)
 		try:
-			cls.speechEffectWhenExecuted = property(speechEffect)
+			cls.speechEffectWhenExecuted = self._speechEffectProp
 		except Exception:
 			log.debugWarning("largePrint: 無法讓翻頁鍵不停語音", exc_info=True)
 
@@ -953,19 +966,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._lineTimer:
 			self._lineTimer.Stop()
 			self._lineTimer = None
-		ui.message = self._origUiMessage
-		try:
-			del filter_speechSequence.apply
-		except AttributeError:
-			pass
+		# 自己那層之後都直接轉交；還是最外層的才換回替換前的樣子
+		self._active = False
+		if ui.message is self._uiMessageWrapper:
+			ui.message = self._origUiMessage
+		if filter_speechSequence.__dict__.get("apply") is self._applyWrapper:
+			if self._prevApply is not None:
+				filter_speechSequence.apply = self._prevApply
+			else:
+				try:
+					del filter_speechSequence.apply
+				except AttributeError:
+					pass
 		cls = keyboardHandler.KeyboardInputGesture
-		if self._origSpeechEffect is not None:
-			cls.speechEffectWhenExecuted = self._origSpeechEffect
-		else:
-			try:
-				del cls.speechEffectWhenExecuted
-			except AttributeError:
-				pass
+		if cls.__dict__.get("speechEffectWhenExecuted") is self._speechEffectProp:
+			if self._origSpeechEffect is not None:
+				cls.speechEffectWhenExecuted = self._origSpeechEffect
+			else:
+				try:
+					del cls.speechEffectWhenExecuted
+				except AttributeError:
+					pass
 		try:
 			NVDASettingsDialog.categoryClasses.remove(BigTextSettingsPanel)
 		except ValueError:
