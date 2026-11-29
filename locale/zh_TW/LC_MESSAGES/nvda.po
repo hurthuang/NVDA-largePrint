@@ -123,6 +123,12 @@ msgstr "翻頁時語音跟著念這一頁(&R)"
 msgid "Sh&ow Large Print when NVDA starts"
 msgstr "NVDA 啟動時開啟大字顯示(&O)"
 
+msgid "Pause NVDA's &magnifier while Large Print is shown"
+msgstr "大字開著時暫停 NVDA 放大鏡(&M)"
+
+msgid "Large Print cannot pause NVDA's magnifier in this NVDA version. Turn the magnifier off yourself, or turn off this option in the Large Print settings."
+msgstr "這個 NVDA 版本無法讓大字顯示自動暫停放大鏡。請自己關閉放大鏡，或在大字顯示設定裡取消「大字開著時暫停 NVDA 放大鏡」。"
+
 msgid "Check for &updates"
 msgstr "檢查更新(&U)"
 

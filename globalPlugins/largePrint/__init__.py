@@ -87,6 +87,7 @@ config.conf.spec["largePrint"] = {
 	"colors": "string(default=yellowOnBlack)",
 	"speakOnPage": "boolean(default=True)",
 	"showOnStartup": "boolean(default=False)",
+	"pauseMagnifier": "boolean(default=True)",
 	"bold": "boolean(default=False)",
 	"opacity": "integer(default=80, min=50, max=100)",
 	"structure": "string(default=status)",
@@ -797,6 +798,9 @@ class BigTextSettingsPanel(SettingsPanel):
 		self.speakOnPage.SetValue(c["speakOnPage"])
 		self.showOnStartup = h.addItem(wx.CheckBox(self, label=_("Sh&ow Large Print when NVDA starts")))
 		self.showOnStartup.SetValue(c["showOnStartup"])
+		# Translators: setting; when on, NVDA's magnifier is paused while Large Print is shown (otherwise it would magnify and blur the large print)
+		self.pauseMagnifier = h.addItem(wx.CheckBox(self, label=_("Pause NVDA's &magnifier while Large Print is shown")))
+		self.pauseMagnifier.SetValue(c["pauseMagnifier"])
 		updateButton = h.addItem(wx.Button(self, label=_("Check for &updates")))
 		updateButton.Bind(wx.EVT_BUTTON, lambda evt: checkForUpdate(silent=False))
 
@@ -816,8 +820,10 @@ class BigTextSettingsPanel(SettingsPanel):
 		c["candidateDisplay"] = CANDIDATES[self.candidate.GetSelection()][0]
 		c["speakOnPage"] = self.speakOnPage.GetValue()
 		c["showOnStartup"] = self.showOnStartup.GetValue()
+		c["pauseMagnifier"] = self.pauseMagnifier.GetValue()
 		if _plugin:
 			wx.CallAfter(_plugin._refresh)
+			wx.CallAfter(_plugin._applyMagnifierSetting)
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -842,6 +848,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.shown = False
 		self._suppress = 0
 		self._magWasOn = False
+		self._magWarned = False
 		self._raw = None
 		self._lineTimer = None
 		self._pendingInfo = ""
@@ -1407,14 +1414,46 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		ui.message(text)
 
 	# ---- NVDA 放大鏡 ----
-	def _pauseMagnifier(self):
-		self._magWasOn = False
-		try:
-			import _magnifier
+	# NVDA 2026.3 的放大鏡只有內部模組 _magnifier（改了不另行通知）。
+	# 以後若有公開的 magnifier 就先用它；用之前確認 isActive／stop／start 都在。
+	@staticmethod
+	def _magnifierModule():
+		for name in ("magnifier", "_magnifier"):
+			try:
+				mod = __import__(name)
+			except ImportError:
+				continue
+			if all(callable(getattr(mod, f, None)) for f in ("isActive", "stop", "start")):
+				return mod
+		return None
 
-			if _magnifier.isActive():
-				_magnifier.stop(persist=False)
+	def _magnifierUnsupported(self):
+		"""這個 NVDA 版本沒辦法自動暫停放大鏡：每次啟動 NVDA 只提示一次。"""
+		log.debugWarning("largePrint: 找不到可以暫停的 NVDA 放大鏡介面")
+		if self._magWarned:
+			return
+		self._magWarned = True
+		# Translators: spoken once when this NVDA version's magnifier cannot be paused automatically
+		self._message(_(
+			"Large Print cannot pause NVDA's magnifier in this NVDA version. "
+			"Turn the magnifier off yourself, or turn off this option in the Large Print settings."
+		))
+
+	def _pauseMagnifier(self):
+		if self._magWasOn or not conf()["pauseMagnifier"]:
+			return
+		mod = self._magnifierModule()
+		if mod is None:
+			self._magnifierUnsupported()
+			return
+		try:
+			if mod.isActive():
+				# persist=False：只是暫停，不改 NVDA 設定（NVDA 當掉也不會讓放大鏡從此關著）
+				mod.stop(persist=False)
 				self._magWasOn = True
+		except TypeError:
+			# 沒有 persist 參數就不用 stop()，免得改到使用者的設定
+			self._magnifierUnsupported()
 		except Exception:
 			log.debugWarning("largePrint: 暫停放大鏡失敗", exc_info=True)
 
@@ -1422,12 +1461,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if not self._magWasOn:
 			return
 		self._magWasOn = False
+		mod = self._magnifierModule()
+		if mod is None:
+			return
 		try:
-			import _magnifier
-
-			_magnifier.start()
+			mod.start()
 		except Exception:
 			log.debugWarning("largePrint: 恢復放大鏡失敗", exc_info=True)
+
+	def _applyMagnifierSetting(self):
+		"""設定裡改了「暫停放大鏡」，大字開著時立刻照新設定。"""
+		if not self.shown:
+			return
+		if conf()["pauseMagnifier"]:
+			self._pauseMagnifier()
+		else:
+			self._resumeMagnifier()
 
 	# ---- 開關 ----
 	def _show(self):

@@ -19,7 +19,7 @@ When a magnifier zooms in a lot, text gets blurry because it is enlarging charac
 * **Page through and review**: content that does not fit can be paged through, and you can go back to earlier sentences (up to 200). The page can be read aloud as you turn to it. In a document, moving past the newest sentence reads the next line.
 * **Stays out of the way**: the window never takes the focus and mouse clicks pass through it, so you keep using your programs as usual. Its height follows the amount of text, and it can move itself away from the focus.
 * **Mouse tracking**: when NVDA's mouse tracking is on (NVDA+M), whatever the mouse points at is shown in large print too, even while the focus is in an edit field. When the mouse moves into the large print window, the window moves to the other half of the screen so it does not cover what you are pointing at.
-* **Works with NVDA's magnifier**: while Large Print is shown, NVDA's magnifier is paused (otherwise it would magnify the large print and blur it again). It resumes when Large Print is hidden.
+* **Works with NVDA's magnifier**: while Large Print is shown, NVDA's magnifier is paused (otherwise it would magnify the large print and blur it again). It resumes when Large Print is hidden. This can be turned off in the settings.
 * **Zhuyin for Chinese characters** (a setting): Zhuyin (Bopomofo) is drawn vertically to the right of each character, as in Taiwanese school books. For characters with several readings, the reading is chosen from the context. See *Zhuyin* below.
 
 ![Reading a GitHub page with NVDA: the sentence being spoken is shown in large yellow-on-black text across the middle of the screen, semi-transparent, with the original web page visible behind it.](pic/read.jpg)
@@ -64,7 +64,8 @@ NVDA menu → Preferences → Settings → **Large Print**:
    * **Candidates and related words**: the second line shows what NVDA speaks (such as "2 加油的加，加工，參加…").
 8. **Read the page aloud when turning pages** (on by default).
 9. **Show Large Print when NVDA starts** (off by default).
-10. **Check for updates** button.
+10. **Pause NVDA's magnifier while Large Print is shown** (on by default): when off, Large Print leaves the magnifier alone; turn it off yourself to read the large print. If this NVDA version's magnifier cannot be paused automatically, you are told once when Large Print is shown.
+11. **Check for updates** button.
 
 ## Zhuyin
 
