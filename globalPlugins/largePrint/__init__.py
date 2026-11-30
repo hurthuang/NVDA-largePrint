@@ -71,6 +71,8 @@ MIN_CONTRAST = 3.0
 DEFAULT_FACE = "Microsoft JhengHei"
 # 滑鼠移動後幾秒內，大字視窗照滑鼠的位置避開（之後換焦點、移動游標就回到照焦點）
 MOUSE_RECENT = 3.0
+# 跟著語音自動翻頁：在這些標點後面切開回報念到哪裡（英文標點要後面接空白，3.14、1,000 不切）
+PAGE_CUT_RE = re.compile(r"[，。、；：！？…]+[」』）〉》]*|[,;:!?.]+[\"')\]]*(?=\s)|\n")
 # 輸入法選字時大字顯示什麼
 CANDIDATES = [
 	("list", _("Candidates and their numbers")),
@@ -90,6 +92,8 @@ config.conf.spec["largePrint"] = {
 	"fontFace": f"string(default={DEFAULT_FACE})",
 	"colors": "string(default=yellowOnBlack)",
 	"speakOnPage": "boolean(default=True)",
+	# 語音念到下一頁的字時，大字自動翻到那一頁（滑鼠指到一大段時手不用離開滑鼠）
+	"autoPage": "boolean(default=True)",
 	"showOnStartup": "boolean(default=False)",
 	"pauseMagnifier": "boolean(default=True)",
 	"bold": "boolean(default=False)",
@@ -610,6 +614,7 @@ class BigTextFrame(wx.Frame):
 		self.plugin = plugin
 		self.pageCount = 1
 		self.pageLines = []
+		self.layoutText, self.lines, self.perPage = None, [], 1
 		self.status = ""
 		self.info = ""
 		self.caretPos = None  # (這一頁第幾行, 第幾個字)
@@ -756,6 +761,8 @@ class BigTextFrame(wx.Frame):
 		perPage = max(1, (maxH - 2 * margin - statusLineH) // self.lineH)
 		pages = [lines[i : i + perPage] for i in range(0, len(lines), perPage)] or [[]]
 		self.pageCount = len(pages)
+		# 跟著語音自動翻頁時，用這次的斷行找念到的字在第幾頁
+		self.layoutText, self.lines, self.perPage = text, lines, perPage
 		page = self.plugin.pageIndex
 		loc = locateCaret(text, lines, caret) if caret is not None else None
 		if loc and self.plugin._jumpToCaret:
@@ -1012,6 +1019,9 @@ class BigTextSettingsPanel(SettingsPanel):
 		self.candidate.SetSelection(ckeys.index(c["candidateDisplay"]) if c["candidateDisplay"] in ckeys else 0)
 		self.speakOnPage = h.addItem(wx.CheckBox(self, label=_("&Read the page aloud when turning pages")))
 		self.speakOnPage.SetValue(c["speakOnPage"])
+		# Translators: setting; when on, Large Print turns to the next page by itself when speech reaches the text on it
+		self.autoPage = h.addItem(wx.CheckBox(self, label=_("Turn pa&ges automatically as speech reaches them")))
+		self.autoPage.SetValue(c["autoPage"])
 		self.showOnStartup = h.addItem(wx.CheckBox(self, label=_("Sh&ow Large Print when NVDA starts")))
 		self.showOnStartup.SetValue(c["showOnStartup"])
 		# Translators: setting; when on, NVDA's magnifier is paused while Large Print is shown (otherwise it would magnify and blur the large print)
@@ -1092,6 +1102,7 @@ class BigTextSettingsPanel(SettingsPanel):
 		c["structure"] = STRUCTURES[self.structure.GetSelection()][0]
 		c["candidateDisplay"] = CANDIDATES[self.candidate.GetSelection()][0]
 		c["speakOnPage"] = self.speakOnPage.GetValue()
+		c["autoPage"] = self.autoPage.GetValue()
 		c["showOnStartup"] = self.showOnStartup.GetValue()
 		c["pauseMagnifier"] = self.pauseMagnifier.GetValue()
 		if _plugin:
@@ -1135,6 +1146,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._mouseAt = 0.0
 		self._inMouse = False  # 正在處理滑鼠移動（這時念的字是滑鼠指到的）
 		self._rawMouse = False
+		self._manualPage = False  # 這一句使用者自己翻過頁：不再跟著語音自動翻
 		self._roleWords = set()
 		for role in controlTypes.Role:
 			try:
@@ -1288,6 +1300,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		segments = []  # (插入位置, 內容, 角色狀態位置資訊)
 		parts, infos = [], []
 		start = 0
+		# 內容的字串：(序列第幾項, 屬於第幾段, 在這段內容裡從第幾個字開始, 前面去掉幾個空白)
+		contentItems = []
 
 		def flush():
 			if parts or (infos and mode == "status"):
@@ -1305,16 +1319,61 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				if mode != "inline" and (s in self._noiseWords or self._noiseRe.match(s)):
 					infos.append(s)
 				else:
+					off = sum(len(p) for p in parts) + len(parts)  # 段內容是 " ".join(parts)
+					contentItems.append((i, len(segments), off, len(item) - len(item.lstrip())))
 					parts.append(s)
 		flush()
 		self._raw = [(t, info) for _i, t, info in segments]
 		mouse = self._rawMouse = self._inMouse
 		if not segments:
 			return seq
-		out = list(seq)
-		for pos, text, info in reversed(segments):
-			out.insert(pos, CallbackCommand(lambda t=text, f=info: self._spoken(t, f, mouse), name="largePrint:segment"))
+		starts = {pos: (text, info) for pos, text, info in segments}
+		# 跟著語音自動翻頁：一段很長時，在標點後面切開、插 CallbackCommand 回報念到第幾個字。
+		# 只在標點切，語音字典（WorldVoice 在 filter 裡套）的前後文才不會被切斷
+		pieces = {}
+		if conf()["autoPage"]:
+			for i, seg, off, lead in contentItems:
+				text = segments[seg][1]
+				cuts = [m.end() for m in PAGE_CUT_RE.finditer(seq[i]) if m.end() < len(seq[i])]
+				if not cuts:
+					continue
+				out = []
+				prev = 0
+				for c in cuts + [len(seq[i])]:
+					at = off + max(0, prev - lead)
+					if at > 0:
+						out.append(CallbackCommand(lambda t=text, o=at: self._spokenAt(t, o), name="largePrint:at"))
+					out.append(seq[i][prev:c])
+					prev = c
+				pieces[i] = out
+		out = []
+		for i, item in enumerate(seq):
+			if i in starts:
+				text, info = starts[i]
+				out.append(CallbackCommand(lambda t=text, f=info: self._spoken(t, f, mouse), name="largePrint:segment"))
+			if i in pieces:
+				out.extend(pieces[i])
+			else:
+				out.append(item)
 		return out
+
+	def _spokenAt(self, text, offset):
+		"""語音念到這段內容第 offset 個字：那個字在後面的頁就翻過去（不念，語音本來就在念）。"""
+		if self._suppress or self._manualPage or self.browseIndex is not None or not self.history:
+			return
+		cur, _info, caret = self.history[-1]
+		frame = self.frame
+		if cur != text or caret is not None or not (self.shown and frame and frame.IsShown()):
+			return
+		if frame.pageCount < 2 or frame.layoutText != text:
+			return
+		loc = locateCaret(text, frame.lines, offset)
+		if not loc:
+			return
+		page = loc[0] // frame.perPage
+		if page > self.pageIndex:
+			self.pageIndex = page
+			self._refresh()
 
 	def _speechIsAudible(self):
 		"""語音真的會念出來、而且語音引擎會回報念到哪裡。"""
@@ -1373,6 +1432,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self.history.append((text, info, caret))
 		self.browseIndex = None
 		self.pageIndex = 0
+		self._manualPage = False
 
 	# ---- 編輯區：顯示游標那一行 ----
 	def _editFocus(self):
@@ -1881,6 +1941,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _turned(self):
 		"""翻頁或換句之後：重畫；設定開著時語音改念這一頁。"""
+		self._manualPage = True
 		self._refresh()
 		if not conf()["speakOnPage"] or not self.frame:
 			return

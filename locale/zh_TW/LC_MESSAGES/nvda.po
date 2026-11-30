@@ -120,6 +120,9 @@ msgstr "輸入法選字時顯示(&W):"
 msgid "&Read the page aloud when turning pages"
 msgstr "翻頁時語音跟著念這一頁(&R)"
 
+msgid "Turn pa&ges automatically as speech reaches them"
+msgstr "語音念到下一頁時自動翻頁(&G)"
+
 msgid "Sh&ow Large Print when NVDA starts"
 msgstr "NVDA 啟動時開啟大字顯示(&O)"
 
