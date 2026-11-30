@@ -95,7 +95,7 @@ After NVDA starts, the add-on checks GitHub once in the background for a newer v
 
 GPL v2. See [LICENSE](LICENSE).
 
-The Zhuyin font and data (`globalPlugins/largePrint/zhuyin/`, see README.txt there):
+The Zhuyin font and data (`globalPlugins/largePrint/core/zhuyin/`, see README.txt there):
 
 * Bpmf Iansui by ButTaiwan ([bpmfvs](https://github.com/ButTaiwan/bpmfvs)): SIL Open Font License 1.1
 * Reading table and polyphone word list: from bpmfvs, Apache License 2.0

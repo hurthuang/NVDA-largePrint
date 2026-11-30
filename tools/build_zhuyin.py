@@ -1,4 +1,4 @@
-"""產生大字注音用的資料檔（globalPlugins/largePrint/zhuyin/）。
+"""產生大字注音用的資料檔（globalPlugins/largePrint/core/zhuyin/）。
 
 用法：
   node tools/export_mcbopomofo.js <McBopomofoWeb> mc_words.tsv
@@ -38,7 +38,7 @@ def norm(r):
 
 def main():
 	bpmfvs, mcPath, fontPath = sys.argv[1:4]
-	out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "globalPlugins", "largePrint", "zhuyin")
+	out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "globalPlugins", "largePrint", "core", "zhuyin")
 	os.makedirs(out, exist_ok=True)
 
 	font = TTFont(fontPath)

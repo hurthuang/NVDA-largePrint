@@ -95,7 +95,7 @@ NVDA 啟動後會在背景檢查一次 GitHub 上有沒有新版本，有新版�
 
 GPL v2，見 [LICENSE](LICENSE)。
 
-注音用的字型與資料（`globalPlugins/largePrint/zhuyin/`，說明見該資料夾的 README.txt）：
+注音用的字型與資料（`globalPlugins/largePrint/core/zhuyin/`，說明見該資料夾的 README.txt）：
 
 * 注音芫荽 Bpmf Iansui（ButTaiwan，[bpmfvs](https://github.com/ButTaiwan/bpmfvs)）：SIL Open Font License 1.1
 * 讀音表、破音詞表：取自 bpmfvs，Apache License 2.0
