@@ -1,0 +1,536 @@
+# 抓字：UI Automation 找到那個點的元件，用 TextPattern 從那個點撐成一行（或一段）。
+# 沒有 TextPattern 的：傳統 Edit 控制項（舊記事本）用 EM_CHARFROMPOS＋EM_GETLINE，
+# 按鈕、選單、清單項目這類用名稱。
+# 記得目前讀到哪一行（cur），鍵盤可以往下一行、上一行移，畫面上的位置（rects）給外框和滑鼠游標用。
+# 全部在背景執行緒跑（UIA 跨程序呼叫，卡住時不擋畫面）。
+
+import ctypes
+import ctypes.wintypes as wt
+import logging
+import os
+import threading
+import time
+
+import comtypes
+import comtypes.client
+
+log = logging.getLogger("largePrint.app")
+
+user32 = ctypes.windll.user32
+user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.SendMessageW.restype = ctypes.c_ssize_t
+user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+user32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+
+UNIT_LINE = 3
+UNIT_PARAGRAPH = 4
+TEXT_PATTERN = 10014
+SCROLL_ITEM_PATTERN = 10017
+SCROLL_PATTERN = 10004
+SCROLL_SMALL_DECREMENT, SCROLL_NO_AMOUNT, SCROLL_SMALL_INCREMENT = 1, 2, 4
+IS_TEXT_PATTERN_AVAILABLE = 30040
+ENDPOINT_START, ENDPOINT_END = 0, 1
+EM_GETFIRSTVISIBLELINE = 0xCE
+EM_GETLINECOUNT = 0xBA
+EM_LINEINDEX, EM_GETLINE, EM_LINELENGTH, EM_LINESCROLL = 0xBB, 0xC4, 0xC1, 0xB6
+EM_POSFROMCHAR, EM_CHARFROMPOS = 0xD6, 0xD7
+
+# 沒有 TextPattern 時，這些控制項用名稱（按鈕、連結、選單、清單項目…）；
+# 視窗、窗格、群組、文件的名稱多半是標題，指到空白處會一直跳出來，不用
+NAME_TYPES = {
+	50000,  # Button
+	50002,  # CheckBox
+	50003,  # ComboBox
+	50005,  # Hyperlink
+	50006,  # Image
+	50007,  # ListItem
+	50011,  # MenuItem
+	50013,  # RadioButton
+	50019,  # TabItem
+	50020,  # Text
+	50022,  # ToolTip
+	50024,  # TreeItem
+	50029,  # DataItem
+	50031,  # SplitButton
+	50035,  # HeaderItem
+}
+
+# 點在行和行之間、字的旁邊（離某一行不到一行高）：不算抓到，也不算沒有字，大字維持原本的
+KEEP = object()
+
+
+class Result:
+	"""kind：grab（滑鼠抓字）、move（往前後一行）、end（已經是第一行／最後一行）、rects（只更新位置）。
+	text：字；None＝那裡沒有字；KEEP＝在字的附近。rects：那一行在螢幕上的位置 [(左, 上, 寬, 高)]。"""
+
+	def __init__(self, kind, text=None, rects=(), x=None, y=None, origin=None):
+		self.kind, self.text, self.rects, self.x, self.y, self.origin = kind, text, list(rects), x, y, origin
+
+
+class Grabber:
+	"""背景執行緒。request／move／refresh 放進工作清單，做完呼叫 onResult(Result)。
+	滑鼠抓字只做最新的一個（還沒做的舊要求直接丟掉）；往前後一行照順序做。"""
+
+	def __init__(self, onResult):
+		self.onResult = onResult
+		self._jobs = []
+		self._cond = threading.Condition()
+		self._stop = False
+		self._pid = os.getpid()
+		self.cur = None  # ("uia", range, host, unit)、("edit", hwnd, 第幾行) 或 ("el", 元件)（按鈕之類，不能往下一行）
+		self._thread = threading.Thread(target=self._run, name="largePrint-grab", daemon=True)
+		self._thread.start()
+
+	def _add(self, job, replace=()):
+		with self._cond:
+			self._jobs = [j for j in self._jobs if j[0] not in replace]
+			self._jobs.append(job)
+			self._cond.notify()
+
+	def request(self, x, y, unit=UNIT_LINE):
+		self._add(("grab", x, y, unit), replace=("grab", "rects"))
+
+	def move(self, delta, unit=UNIT_LINE, origin="key"):
+		self._add(("move", delta, unit, origin), replace=("rects",))
+
+	def refresh(self):
+		with self._cond:
+			if self._jobs:
+				return  # 有別的工作在等，做完自然會有新位置
+		self._add(("rects",))
+
+	def stop(self):
+		with self._cond:
+			self._stop = True
+			self._cond.notify()
+
+	def _run(self):
+		comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+		comtypes.client.GetModule("UIAutomationCore.dll")
+		from comtypes.gen import UIAutomationClient as UIA
+
+		self.UIA = UIA
+		self.uia = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
+		self.walker = self.uia.ControlViewWalker
+		while True:
+			with self._cond:
+				while not self._jobs and not self._stop:
+					self._cond.wait()
+				if self._stop:
+					return
+				job = self._jobs.pop(0)
+			try:
+				res = getattr(self, "_job_" + job[0])(*job[1:])
+			except Exception:
+				log.debug("job %s failed", job[0], exc_info=True)
+				res = Result("rects") if job[0] == "rects" else None
+			if res is not None:
+				self.onResult(res)
+
+	# ---- 滑鼠抓字 ----
+	def _job_grab(self, x, y, unit):
+		res = self._grab(x, y, unit)
+		if res.text is None:
+			# Chrome 剛被 UI Automation 問到時才開始準備無障礙資訊，第一次常抓不到：等一下再試一次
+			time.sleep(0.15)
+			with self._cond:
+				newer = any(j[0] == "grab" for j in self._jobs)
+			if not newer:
+				res = self._grab(x, y, unit)
+		return res
+
+	def _grab(self, x, y, unit):
+		UIA = self.UIA
+		pt = UIA.tagPOINT(x, y)
+		res = Result("grab", x=x, y=y, origin="mouse")
+		try:
+			el = self.uia.ElementFromPoint(pt)
+		except comtypes.COMError:
+			return res  # 例如權限比較高的視窗（系統管理員執行的程式、NVDA）
+		if not el:
+			return res
+		host, tp = self._textPattern(el)
+		if tp is not None:
+			try:
+				rng = tp.RangeFromPoint(pt)
+				rng.ExpandToEnclosingUnit(unit)
+				rects = self._rects(rng)
+				where = self._where(rects, x, y, self._hostRect(self._document(host)))
+				if where == "hit":
+					self.cur = ("uia", rng, self._document(host), unit)
+					res.text, res.rects = rng.GetText(-1), rects
+					return res
+				if where == "near":
+					res.text = KEEP
+					return res
+				# 離字很遠（文件外面）：再看看是不是按鈕之類有名稱的
+			except comtypes.COMError:
+				pass
+		cls = el.CurrentClassName or ""
+		hwnd = el.CurrentNativeWindowHandle
+		if hwnd and cls.lower() in ("edit", "tedit", "thunderrt6textbox"):
+			line = editLineAt(hwnd, x, y)
+			if line is not None:
+				text = editLine(hwnd, line, unit)
+				if text:
+					self.cur = ("edit", hwnd, line)
+					res.text, res.rects = text, editRects(hwnd, line)
+			return res
+		if el.CurrentControlType in NAME_TYPES:
+			res.text = el.CurrentName or None
+			if res.text:
+				self.cur = ("el", el)  # 按鈕之類：不能往下一行，外框照樣跟著捲動
+				res.rects = self._elRect(el)
+		return res
+
+	def _textPattern(self, el):
+		"""el 或它往上第一個有 TextPattern 的（最多 15 層）。"""
+		UIA = self.UIA
+		for _i in range(15):
+			if not el:
+				return None, None
+			try:
+				if el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
+					p = el.GetCurrentPattern(TEXT_PATTERN).QueryInterface(UIA.IUIAutomationTextPattern)
+					return el, p
+			except comtypes.COMError:
+				pass
+			try:
+				el = self.walker.GetParentElement(el)
+			except comtypes.COMError:
+				return None, None
+		return None, None
+
+	def _document(self, host):
+		"""整份文件（看得到的範圍用它算）。Chrome 裡每個段落自己也有 TextPattern，
+		用段落當範圍的話，下一段的字都算在範圍外、看不到。往上找文件（Document），
+		沒有的話用最外層有 TextPattern 的。"""
+		try:
+			if host.CurrentControlType == 50030:
+				return host
+		except comtypes.COMError:
+			pass
+		outer = host
+		el = host
+		for _i in range(40):
+			try:
+				el = self.walker.GetParentElement(el)
+			except comtypes.COMError:
+				break
+			if not el:
+				break
+			try:
+				if el.CurrentControlType == 50030:  # Document
+					return el
+				if el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
+					outer = el
+			except comtypes.COMError:
+				break
+		return outer
+
+	@staticmethod
+	def _rects(rng):
+		try:
+			a = rng.GetBoundingRectangles()
+		except comtypes.COMError:
+			return []
+		a = list(a) if a else []
+		return [tuple(int(v) for v in a[i : i + 4]) for i in range(0, len(a) - 3, 4) if a[i + 2] > 0 and a[i + 3] > 0]
+
+	@staticmethod
+	def _hostRect(host):
+		try:
+			r = host.CurrentBoundingRectangle
+			return r.left, r.top, r.right, r.bottom
+		except Exception:
+			return None
+
+	@staticmethod
+	def _elRect(el):
+		try:
+			r = el.CurrentBoundingRectangle
+			if r.right > r.left and r.bottom > r.top:
+				return [(r.left, r.top, r.right - r.left, r.bottom - r.top)]
+		except Exception:
+			pass
+		return []
+
+	@staticmethod
+	def _where(rects, x, y, host):
+		"""點在這一行上："hit"；離這一行不到一行高（行距）："near"；更遠："far"。
+		左右不用對準字：同一個高度、在文件裡面（短行右邊的空白、左邊邊界）都算指到這一行。"""
+		if not rects:
+			return "hit"  # 量不到範圍的就相信它
+		inDoc = host is None or host[0] <= x < host[2]
+		near = False
+		for left, top, w, h in rects:
+			# 上下多算一點點：中文字的行距、注音
+			if top - 2 <= y < top + h + 2 and (inDoc or left - 4 <= x < left + w + 4):
+				return "hit"
+			if left - h <= x < left + w + h and top - h <= y < top + 2 * h:
+				near = True
+		return "near" if near else "far"
+
+	# ---- 往前後一行 ----
+	def _job_move(self, delta, unit, origin):
+		cur = self.cur
+		if cur is None or cur[0] == "el":
+			return Result("end", origin=origin)
+		if cur[0] == "edit":
+			return self._editMove(delta, unit, origin)
+		_kind, rng, host, _unit = cur
+		step = 1 if delta > 0 else -1
+		r = rng.Clone()
+		# 收到這一行的開頭，再移；空白行跳過
+		r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
+		text = ""
+		for _i in range(200):
+			if r.Move(unit, step) == 0:
+				return Result("end", origin=origin)
+			line = r.Clone()
+			line.ExpandToEnclosingUnit(unit)
+			# 到文件頭尾時有的程式 Move 照樣回報移動了，撐開卻還是同一行：沒有往前走就是到底了
+			if line.CompareEndpoints(ENDPOINT_START, rng, ENDPOINT_START) * step <= 0:
+				return Result("end", origin=origin)
+			text = line.GetText(-1)
+			if text.strip() and text.strip() != "￼":
+				break
+			r = line
+			r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
+		else:
+			return Result("end", origin=origin)
+		rects = self._visible(line, host, whole=True)
+		if not rects:
+			# 不在畫面上（或只露出一部分）：捲過去（往下讀時貼齊下緣，往上讀時貼齊上緣），
+			# 程式重新排版要一點時間，等位置出來（最多 0.5 秒）
+			try:
+				line.ScrollIntoView(step < 0)
+			except comtypes.COMError:
+				pass
+			rects = self._waitVisible(line, host, 3)
+			if not rects and self._scrollItem(line):
+				# Chrome 不理文字範圍的 ScrollIntoView：改叫那一行所在的元件捲過來
+				rects = self._waitVisible(line, host, 10)
+			if not rects:
+				# 只露出一條邊時 Chrome 當作已經看得到，不捲：叫文件一小格一小格捲
+				rects = self._scrollSteps(line, host, step)
+			if not rects:
+				rects = self._visible(line, host)
+		self.cur = ("uia", line, host, unit)
+		return Result("move", text=text, rects=rects, origin=origin)
+
+	def _waitVisible(self, rng, host, tries):
+		for _i in range(tries):
+			time.sleep(0.05)
+			rects = self._visible(rng, host, whole=True)
+			if rects:
+				return rects
+		return []
+
+	def _scrollItem(self, rng):
+		"""rng 所在的元件（或往上幾層）用 ScrollItemPattern 捲到畫面上。"""
+		UIA = self.UIA
+		try:
+			el = rng.GetEnclosingElement()
+		except comtypes.COMError:
+			return False
+		for _i in range(5):
+			if not el:
+				return False
+			try:
+				p = el.GetCurrentPattern(SCROLL_ITEM_PATTERN)
+				if p:
+					p.QueryInterface(UIA.IUIAutomationScrollItemPattern).ScrollIntoView()
+					return True
+			except comtypes.COMError:
+				pass
+			try:
+				el = self.walker.GetParentElement(el)
+			except comtypes.COMError:
+				return False
+		return False
+
+	def _scrollSteps(self, rng, host, step):
+		"""文件（或它往上幾層）的 ScrollPattern 往下（step>0）或往上捲一小格，直到這一行整個露出來（最多 5 格）。"""
+		UIA = self.UIA
+		el = host
+		pat = None
+		for _i in range(5):
+			if not el:
+				return []
+			try:
+				p = el.GetCurrentPattern(SCROLL_PATTERN)
+				if p:
+					pat = p.QueryInterface(UIA.IUIAutomationScrollPattern)
+					break
+			except comtypes.COMError:
+				pass
+			try:
+				el = self.walker.GetParentElement(el)
+			except comtypes.COMError:
+				return []
+		if pat is None:
+			return []
+		for _i in range(5):
+			try:
+				pat.Scroll(SCROLL_NO_AMOUNT, SCROLL_SMALL_INCREMENT if step > 0 else SCROLL_SMALL_DECREMENT)
+			except comtypes.COMError:
+				return []
+			rects = self._waitVisible(rng, host, 4)
+			if rects:
+				return rects
+		return []
+
+	def _visible(self, rng, host, whole=False):
+		"""這一行在畫面上看得到的部分（在文件的範圍裡面）；看不到就是 []。
+		whole：要上下整個都在畫面裡才算（只露出一條邊的要捲過去）。"""
+		rects = self._rects(rng)
+		h = self._hostRect(host)
+		if h:
+			if whole:
+				# 程式回報的是切掉之後看得到的部分：貼著上緣或下緣的，就是被切到了
+				rects = [r for r in rects if r[1] > h[1] + 1 and r[1] + r[3] < h[3] - 1 and r[0] + r[2] > h[0] and r[0] < h[2]]
+			else:
+				rects = [r for r in rects if r[1] + r[3] > h[1] and r[1] < h[3] and r[0] + r[2] > h[0] and r[0] < h[2]]
+		return rects
+
+	def _job_rects(self):
+		"""捲動之後重新量目前這一行的位置（外框跟著動）。"""
+		cur = self.cur
+		if cur is None:
+			return Result("rects")
+		if cur[0] == "edit":
+			return Result("rects", rects=editRects(cur[1], cur[2]))
+		if cur[0] == "el":
+			rects = self._elRect(cur[1])
+			if rects and not self._sameElementAt(cur[1], rects[0]):
+				return Result("rects", text=cur, origin="stale")
+			return Result("rects", rects=rects)
+		_kind, rng, host, unit = cur
+		rects = self._visible(rng, host)
+		if rects and not self._sameLineAt(rng, unit, rects[0]):
+			# 捲動之後原本那一行已經不在那裡（Facebook 這類網頁會把捲走的內容換掉，
+			# Chrome 對已經不在的那一行還回報舊位置）：外框收起來
+			return Result("rects", text=cur, origin="stale")
+		return Result("rects", rects=rects)
+
+	@staticmethod
+	def _center(rect):
+		left, top, w, h = rect
+		return left + min(w // 2, max(2, h // 2)), top + h // 2
+
+	def _sameLineAt(self, rng, unit, rect):
+		"""畫面上 rect 那裡現在實際抓到的，還是 rng 那一行嗎？"""
+		x, y = self._center(rect)
+		pt = self.UIA.tagPOINT(x, y)
+		try:
+			el = self.uia.ElementFromPoint(pt)
+			_host, tp = self._textPattern(el)
+			if tp is None:
+				return False
+			r2 = tp.RangeFromPoint(pt)
+			r2.ExpandToEnclosingUnit(unit)
+			return r2.GetText(-1) == rng.GetText(-1)
+		except comtypes.COMError:
+			return False
+
+	def _sameElementAt(self, el, rect):
+		x, y = self._center(rect)
+		try:
+			at = self.uia.ElementFromPoint(self.UIA.tagPOINT(x, y))
+			return bool(at) and bool(self.uia.CompareElements(at, el))
+		except comtypes.COMError:
+			return False
+
+	def canMove(self):
+		"""目前這一行可以往前後移（文件裡的字；按鈕之類不行）。"""
+		cur = self.cur
+		return cur is not None and cur[0] != "el"
+
+	def _editMove(self, delta, unit, origin):
+		_kind, hwnd, line = self.cur
+		count = user32.SendMessageW(hwnd, EM_GETLINECOUNT, 0, 0)
+		step = 1 if delta > 0 else -1
+		n = line
+		text = None
+		for _i in range(200):
+			n += step
+			if not 0 <= n < count:
+				return Result("end", origin=origin)
+			text = editLine(hwnd, n, unit)
+			if text and text.strip():
+				break
+		else:
+			return Result("end", origin=origin)
+		# 不在畫面上就捲過去，只捲剛好讓這一行露出來的行數
+		first = user32.SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0)
+		cr = wt.RECT()
+		user32.GetClientRect(hwnd, ctypes.byref(cr))
+		top = editRects(hwnd, first)
+		lineH = top[0][3] if top else 20
+		visible = max(1, cr.bottom // lineH)
+		if n < first:
+			user32.SendMessageW(hwnd, EM_LINESCROLL, 0, n - first)
+		elif n > first + visible - 1:
+			user32.SendMessageW(hwnd, EM_LINESCROLL, 0, n - (first + visible - 1))
+		rects = editRects(hwnd, n)
+		self.cur = ("edit", hwnd, n)
+		return Result("move", text=text, rects=rects, origin=origin)
+
+
+def editLineAt(hwnd, x, y):
+	"""傳統 Edit 控制項：螢幕上 (x, y) 是第幾行，不在文字框裡就 None。"""
+	p = wt.POINT(x, y)
+	user32.ScreenToClient(hwnd, ctypes.byref(p))
+	if p.x < 0 or p.y < 0:
+		return None
+	r = user32.SendMessageW(hwnd, EM_CHARFROMPOS, 0, (p.y & 0xFFFF) << 16 | (p.x & 0xFFFF))
+	if r == -1:
+		return None
+	return (r >> 16) & 0xFFFF
+
+
+def editLine(hwnd, line, unit=UNIT_LINE):
+	"""傳統 Edit 控制項第 line 行的字（舊記事本沒開自動換行時一行就是一段）。"""
+	start = user32.SendMessageW(hwnd, EM_LINEINDEX, line, 0)
+	if start < 0:
+		return None
+	n = user32.SendMessageW(hwnd, EM_LINELENGTH, start, 0)
+	if n <= 0:
+		return None
+	buf = ctypes.create_unicode_buffer(n + 2)
+	ctypes.cast(buf, ctypes.POINTER(ctypes.c_ushort))[0] = n + 1  # 第一個 WORD 是緩衝區大小
+	got = user32.SendMessageW(hwnd, EM_GETLINE, line, ctypes.addressof(buf))
+	return buf.value[:got] or None
+
+
+def _charPos(hwnd, ch):
+	r = user32.SendMessageW(hwnd, EM_POSFROMCHAR, ch, 0)
+	if r == -1:
+		return None
+	x, y = ctypes.c_short(r & 0xFFFF).value, ctypes.c_short((r >> 16) & 0xFFFF).value
+	return x, y
+
+
+def editRects(hwnd, line):
+	"""傳統 Edit 控制項第 line 行在螢幕上的位置；捲出畫面就是 []。"""
+	start = user32.SendMessageW(hwnd, EM_LINEINDEX, line, 0)
+	if start < 0:
+		return []
+	n = user32.SendMessageW(hwnd, EM_LINELENGTH, start, 0)
+	a = _charPos(hwnd, start)
+	if a is None:
+		return []
+	nxt = user32.SendMessageW(hwnd, EM_LINEINDEX, line + 1, 0)
+	b = _charPos(hwnd, nxt) if nxt > start else None
+	h = (b[1] - a[1]) if b and b[1] > a[1] else 20
+	e = _charPos(hwnd, start + n - 1) if n > 0 else None
+	w = (e[0] - a[0] + h // 2) if e and e[1] == a[1] else h
+	cr = wt.RECT()
+	user32.GetClientRect(hwnd, ctypes.byref(cr))
+	if a[1] + h <= 0 or a[1] >= cr.bottom:
+		return []
+	p = wt.POINT(a[0], a[1])
+	user32.ClientToScreen(hwnd, ctypes.byref(p))
+	return [(p.x, p.y, max(w, 8), h)]

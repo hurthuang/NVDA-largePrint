@@ -1,0 +1,2 @@
+wxPython==4.2.4
+comtypes==1.4.11

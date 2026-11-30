@@ -1,2 +1,4 @@
 *.ttf binary
 *.mo binary
+# 獨立版不放進 .nvda-addon（git archive）
+app export-ignore

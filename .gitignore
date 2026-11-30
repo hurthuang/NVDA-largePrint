@@ -4,3 +4,8 @@
 # Python
 __pycache__/
 *.pyc
+
+# 獨立版
+app/.venv/
+app/build/
+app/dist/
