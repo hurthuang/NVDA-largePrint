@@ -30,11 +30,15 @@ SCROLL_ITEM_PATTERN = 10017
 SCROLL_PATTERN = 10004
 SCROLL_SMALL_DECREMENT, SCROLL_NO_AMOUNT, SCROLL_SMALL_INCREMENT = 1, 2, 4
 IS_TEXT_PATTERN_AVAILABLE = 30040
+VALUE_IS_READ_ONLY = 30046
+IS_VALUE_PATTERN_AVAILABLE = 30043
 ENDPOINT_START, ENDPOINT_END = 0, 1
 EM_GETFIRSTVISIBLELINE = 0xCE
 EM_GETLINECOUNT = 0xBA
 EM_LINEINDEX, EM_GETLINE, EM_LINELENGTH, EM_LINESCROLL = 0xBB, 0xC4, 0xC1, 0xB6
 EM_POSFROMCHAR, EM_CHARFROMPOS = 0xD6, 0xD7
+EM_GETSEL, EM_LINEFROMCHAR = 0xB0, 0xC9
+EDIT_CLASSES = ("edit", "tedit", "thunderrt6textbox")
 
 # 沒有 TextPattern 時，這些控制項用名稱（按鈕、連結、選單、清單項目…）；
 # 視窗、窗格、群組、文件的名稱多半是標題，指到空白處會一直跳出來，不用
@@ -59,9 +63,36 @@ NAME_TYPES = {
 # 點在行和行之間、字的旁邊（離某一行不到一行高）：不算抓到，也不算沒有字，大字維持原本的
 KEEP = object()
 
+# Windows 11 新版輸入法（微軟注音）的候選字：TextInputHost 裡的清單，選字時焦點跟著選到的字
+IME_HOSTS = ("textinputhost.exe",)
+MENU_OPENED = 20003
+TREE_DESCENDANTS = 4
+CAND_PANEL = "TEMPLATE_PART_CandidatePanel"
+_procNames = {}
+
+
+def processName(pid):
+	"""程式的檔名（小寫）；記住，不用每次問。"""
+	name = _procNames.get(pid)
+	if name is None:
+		name = ""
+		kernel32 = ctypes.windll.kernel32
+		h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+		if h:
+			buf = ctypes.create_unicode_buffer(260)
+			n = wt.DWORD(260)
+			if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+				name = os.path.basename(buf.value).lower()
+			kernel32.CloseHandle(h)
+		if len(_procNames) > 500:
+			_procNames.clear()
+		_procNames[pid] = name
+	return name
+
 
 class Result:
-	"""kind：grab（滑鼠抓字）、move（往前後一行）、end（已經是第一行／最後一行）、rects（只更新位置）。
+	"""kind：grab（滑鼠抓字）、move（往前後一行）、end（已經是第一行／最後一行）、rects（只更新位置）、
+	caret（游標那一行）、cand（候選字：labels、index，rects 是候選字視窗）、candEnd（候選字收起來）。
 	text：字；None＝那裡沒有字；KEEP＝在字的附近。rects：那一行在螢幕上的位置 [(左, 上, 寬, 高)]。"""
 
 	def __init__(self, kind, text=None, rects=(), x=None, y=None, origin=None):
@@ -78,7 +109,7 @@ class Grabber:
 		self._cond = threading.Condition()
 		self._stop = False
 		self._pid = os.getpid()
-		self.cur = None  # ("uia", range, host, unit)、("edit", hwnd, 第幾行) 或 ("el", 元件)（按鈕之類，不能往下一行）
+		self.cur = None  # ("uia", range, host, unit)、("edit", hwnd, 第幾行) 或 ("el", 元件, 字)（按鈕之類，不能往下一行）
 		self._thread = threading.Thread(target=self._run, name="largePrint-grab", daemon=True)
 		self._thread.start()
 
@@ -100,19 +131,36 @@ class Grabber:
 				return  # 有別的工作在等，做完自然會有新位置
 		self._add(("rects",))
 
+	def caret(self, unit=UNIT_LINE):
+		"""看焦點所在的輸入框，游標在哪一行（打字時跟著游標）。有別的工作在等就下次再看。"""
+		with self._cond:
+			if self._jobs:
+				return
+		self._add(("caret", unit))
+
 	def stop(self):
 		with self._cond:
 			self._stop = True
 			self._cond.notify()
 
 	def _run(self):
-		comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
-		comtypes.client.GetModule("UIAutomationCore.dll")
-		from comtypes.gen import UIAutomationClient as UIA
+		try:
+			comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+			comtypes.client.GetModule("UIAutomationCore.dll")
+			from comtypes.gen import UIAutomationClient as UIA
 
-		self.UIA = UIA
-		self.uia = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
-		self.walker = self.uia.ControlViewWalker
+			self.UIA = UIA
+			self.uia = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
+			self.walker = self.uia.ControlViewWalker
+			log.info("UI Automation ready")
+		except Exception:
+			# 打包版看不到錯誤輸出：一定要寫進記錄檔
+			log.exception("UI Automation not available")
+			return
+		try:
+			self._watchCandidates()
+		except Exception:
+			log.exception("cannot watch IME candidates")
 		while True:
 			with self._cond:
 				while not self._jobs and not self._stop:
@@ -127,6 +175,223 @@ class Grabber:
 				res = Result("rects") if job[0] == "rects" else None
 			if res is not None:
 				self.onResult(res)
+
+	# ---- 輸入法候選字 ----
+	def _watchCandidates(self):
+		"""聽焦點換了的通知：焦點跑到輸入法的候選字清單時，送出這一頁的候選字（Result "cand"），
+		候選字收起來或焦點回到別的程式時送出 "candEnd"。通知在 UIA 自己的執行緒來。"""
+		grabber = self
+		self._candOpen = False
+
+		class FocusHandler(comtypes.COMObject):
+			_com_interfaces_ = [self.UIA.IUIAutomationFocusChangedEventHandler]
+
+			def HandleFocusChangedEvent(self, sender):
+				try:
+					grabber._onFocus(sender)
+				except Exception:
+					log.debug("candidate focus failed", exc_info=True)
+				return 0
+
+		# 打字的那個輸入框：候選字出現時焦點在輸入法那邊，要從這裡讀游標那一行
+		self._docFocus = None
+		try:
+			el = self.uia.GetFocusedElement()
+			if el and processName(el.CurrentProcessId) not in IME_HOSTS:
+				self._docFocus = el
+		except comtypes.COMError:
+			pass
+		self._focusHandler = FocusHandler()
+		self.uia.AddFocusChangedEventHandler(None, self._focusHandler)
+
+		# 候選字視窗剛打開時沒有焦點通知（移到下一個字才有）：聽「選單打開」，直接讀選到的那個
+		class MenuHandler(comtypes.COMObject):
+			_com_interfaces_ = [self.UIA.IUIAutomationEventHandler]
+
+			def HandleAutomationEvent(self, sender, eventId):
+				try:
+					grabber._onMenuOpened(sender)
+				except Exception:
+					log.debug("candidate menu failed", exc_info=True)
+				return 0
+
+		self._menuHandler = MenuHandler()
+		self.uia.AddAutomationEventHandler(MENU_OPENED, self.uia.GetRootElement(), TREE_DESCENDANTS, None, self._menuHandler)
+
+	def _onMenuOpened(self, menu):
+		if not menu or processName(menu.CurrentProcessId) not in IME_HOSTS:
+			return
+		cond = self.uia.CreatePropertyCondition(30011, CAND_PANEL)  # AutomationId
+		for _try in range(6):
+			panel = menu.FindFirst(TREE_DESCENDANTS, cond)
+			if panel:
+				# 選到的那個（SelectionItem.IsSelected）；都沒有就是第一個
+				first = sel = None
+				c = self.walker.GetFirstChildElement(panel)
+				while c:
+					cr = c.CurrentBoundingRectangle
+					if not c.CurrentIsOffscreen and cr.right > cr.left and cr.bottom > cr.top:
+						if first is None:
+							first = c
+						if c.GetCurrentPropertyValue(30079) is True:
+							sel = c
+							break
+					c = self.walker.GetNextSiblingElement(c)
+				if sel or first:
+					self._showCandidates(panel, sel or first)
+					return
+			time.sleep(0.05)  # 剛打開，清單可能還沒填好
+
+	def _candEnd(self):
+		if self._candOpen:
+			self._candOpen = False
+			self.onResult(Result("candEnd"))
+
+	def _onFocus(self, el):
+		if not el or processName(el.CurrentProcessId) not in IME_HOSTS:
+			if el:
+				self._docFocus = el
+			self._candEnd()
+			return
+		panel = self.walker.GetParentElement(el)
+		if not panel or panel.CurrentAutomationId != CAND_PANEL:
+			return
+		r = el.CurrentBoundingRectangle
+		if r.right <= r.left or r.bottom <= r.top:
+			self._candEnd()  # 選好字、按 Esc：候選字收起來
+			return
+		self._showCandidates(panel, el)
+
+	def _showCandidates(self, panel, el):
+		"""送出這一頁看得到的候選字、選到的是第幾個、游標那一行。"""
+		labels, si = [], None
+		c = self.walker.GetFirstChildElement(panel)
+		while c and len(labels) < 60:
+			cr = c.CurrentBoundingRectangle
+			if not c.CurrentIsOffscreen and cr.right > cr.left and cr.bottom > cr.top:
+				if si is None and self.uia.CompareElements(c, el):
+					si = len(labels)
+				labels.append(c.CurrentName or "")
+			c = self.walker.GetNextSiblingElement(c)
+		if si is None:
+			return
+		pr = panel.CurrentBoundingRectangle
+		res = Result("cand", rects=[(pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top)], origin="ime")
+		res.labels, res.index = labels, si
+		# 游標那一行（Word、Edge 裡含組字中的字）；讀不到是 None
+		res.line = None
+		if self._docFocus is not None:
+			try:
+				line = self._caretOf(self._docFocus, UNIT_LINE)
+				if line.key is not None and line.caret is not None:
+					res.line = line
+			except Exception:
+				log.debug("caret line for candidates failed", exc_info=True)
+		self._candOpen = True
+		self.onResult(res)
+
+	# ---- 打字時跟著游標 ----
+	def _job_caret(self, unit):
+		"""焦點所在的輸入框裡，游標那一行。
+		Result.caret：游標在這一行的第幾個字；Result.key：比較有沒有變（哪個輸入框、這一行的字、游標位置）；
+		Result.cur：要跟著這一行時放進 self.cur（往前後一行、外框用）。不是輸入框、密碼欄：text 是 None。"""
+		return self._caretOf(self.uia.GetFocusedElement(), unit)
+
+	def _caretOf(self, el, unit):
+		res = Result("caret", origin="caret")
+		res.caret = res.key = res.cur = None
+		if not el:
+			return res
+		try:
+			if el.CurrentIsPassword:
+				return res  # 密碼欄不顯示
+			if processName(el.CurrentProcessId) in IME_HOSTS:
+				return res  # 候選字由 _onFocus 處理
+			ctype = el.CurrentControlType
+			if ctype == 50020 and el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
+				ctype = 50004  # 有焦點、有 TextPattern 的文字（Windows Terminal 的 TermControl）：當輸入框
+			if ctype not in (50004, 50030):  # Edit、Document
+				return self._focusName(res, el)
+			if not el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
+				# 傳統 Edit 控制項（舊記事本、很多程式的輸入框）：沒有 TextPattern，用 EM_ 訊息
+				hwnd = el.CurrentNativeWindowHandle
+				if ctype == 50004 and hwnd and (el.CurrentClassName or "").lower() in EDIT_CLASSES:
+					return self._editCaret(res, hwnd)
+				return res
+			if (ctype == 50030 and el.GetCurrentPropertyValue(IS_VALUE_PATTERN_AVAILABLE)
+					and el.GetCurrentPropertyValue(VALUE_IS_READ_ONLY) is True):
+				# 網頁這類唯讀的文件：沒有在打字。Word 沒有 Value，唯讀預設是 True，不算
+				return res
+			tp = el.GetCurrentPattern(TEXT_PATTERN).QueryInterface(self.UIA.IUIAutomationTextPattern)
+			sel = tp.GetSelection()
+			if not sel or sel.Length == 0:
+				return res
+			caret = sel.GetElement(0).Clone()
+			caret.MoveEndpointByRange(ENDPOINT_END, caret, ENDPOINT_START)
+			line = caret.Clone()
+			line.ExpandToEnclosingUnit(unit)
+			text = line.GetText(-1) or ""
+			before = line.Clone()
+			before.MoveEndpointByRange(ENDPOINT_END, caret, ENDPOINT_START)
+			off = len(before.GetText(-1) or "")
+			try:
+				rid = tuple(el.GetRuntimeId())
+			except Exception:
+				rid = None
+		except comtypes.COMError:
+			return res
+		res.text, res.caret = text, off
+		res.key = (rid, text, off)
+		res.rects = self._rects(line)
+		if not res.rects:
+			# 空白行量不到範圍：用游標本身的位置（給外框、大字視窗避開）
+			try:
+				a = list(caret.GetBoundingRectangles() or [])
+			except comtypes.COMError:
+				a = []
+			res.rects = [(int(a[i]), int(a[i + 1]), max(2, int(a[i + 2])), int(a[i + 3]))
+				for i in range(0, len(a) - 3, 4) if a[i + 3] > 0]
+		res.cur = ("uia", line, self._document(el), unit)
+		return res
+
+	def _focusName(self, res, el):
+		"""焦點不在輸入框：按鈕、清單項目、桌面圖示、選單這類，顯示名稱（沒有游標）。"""
+		if el.CurrentControlType not in NAME_TYPES:
+			return res
+		text = self._elText(el)
+		if not text:
+			return res
+		try:
+			rid = tuple(el.GetRuntimeId())
+		except Exception:
+			rid = None
+		res.text = text
+		res.key = (rid, text, None)
+		res.rects = self._elRect(el)
+		res.cur = ("el", el, text)
+		return res
+
+	@staticmethod
+	def _editCaret(res, hwnd):
+		sel = user32.SendMessageW(hwnd, EM_GETSEL, 0, 0)
+		pos = (sel >> 16) & 0xFFFF  # 選取的結尾（沒選取時就是游標）；超過 65535 個字會不準
+		line = user32.SendMessageW(hwnd, EM_LINEFROMCHAR, pos, 0)
+		start = user32.SendMessageW(hwnd, EM_LINEINDEX, line, 0)
+		if line < 0 or start < 0:
+			return res
+		text = editLine(hwnd, line) or ""
+		off = max(0, min(pos - start, len(text)))
+		res.text, res.caret = text, off
+		res.key = (("edit", hwnd), text, off)
+		res.rects = editRects(hwnd, line)
+		if not res.rects:
+			p = _charPos(hwnd, start)
+			if p is not None:
+				pt = wt.POINT(*p)
+				user32.ClientToScreen(hwnd, ctypes.byref(pt))
+				res.rects = [(pt.x, pt.y, 2, 20)]
+		res.cur = ("edit", hwnd, line)
+		return res
 
 	# ---- 滑鼠抓字 ----
 	def _job_grab(self, x, y, unit):
@@ -177,12 +442,83 @@ class Grabber:
 					self.cur = ("edit", hwnd, line)
 					res.text, res.rects = text, editRects(hwnd, line)
 			return res
+		if el.CurrentControlType not in NAME_TYPES or not el.CurrentName:
+			# 拿到沒有字的外框：LINE（Qt）的對話區上面蓋著一層透明的框，訊息在旁邊的清單裡
+			inner = self._hitInside(el, x, y)
+			if inner is not None:
+				el = inner
 		if el.CurrentControlType in NAME_TYPES:
-			res.text = el.CurrentName or None
+			res.text = self._elText(el) or None
 			if res.text:
-				self.cur = ("el", el)  # 按鈕之類：不能往下一行，外框照樣跟著捲動
+				self.cur = ("el", el, res.text)  # 按鈕之類：不能往下一行，外框照樣跟著捲動
 				res.rects = self._elRect(el)
 		return res
+
+	def _hitInside(self, el, x, y, levels=4, budget=400):
+		"""往上幾層，在底下找蓋住 (x, y)、有名稱的元件（按鈕、清單項目、文字…）。
+		只往蓋住這一點的元件裡面找，看的元件數有上限。"""
+		count = [0]
+		a = el
+		try:
+			pid = el.CurrentProcessId
+			root = self.uia.GetRootElement()
+		except comtypes.COMError:
+			return None
+		for _i in range(levels):
+			try:
+				a = self.walker.GetParentElement(a)
+				# 不出這個程式：到了桌面（最上層）再往下找，會找到別的程式的視窗
+				# （縮到工作列的 LINE 還回報原本的位置）
+				if not a or self.uia.CompareElements(a, root) or a.CurrentProcessId != pid:
+					return None
+			except comtypes.COMError:
+				return None
+			found = self._findAt(a, x, y, 0, count, budget)
+			if found is not None:
+				return found
+			if count[0] >= budget:
+				return None
+		return None
+
+	def _findAt(self, el, x, y, depth, count, budget):
+		if depth > 6:
+			return None
+		try:
+			c = self.walker.GetFirstChildElement(el)
+		except comtypes.COMError:
+			return None
+		while c and count[0] < budget:
+			count[0] += 1
+			try:
+				r = c.CurrentBoundingRectangle
+				if r.left <= x < r.right and r.top <= y < r.bottom and not c.CurrentIsOffscreen:
+					if c.CurrentControlType in NAME_TYPES and c.CurrentName:
+						return c
+					found = self._findAt(c, x, y, depth + 1, count, budget)
+					if found is not None:
+						return found
+				c = self.walker.GetNextSiblingElement(c)
+			except comtypes.COMError:
+				return None
+		return None
+
+	@staticmethod
+	def _elText(el):
+		"""按鈕之類的名稱；下拉式選單的名稱是旁邊的標籤，選到的項目要另外讀值。"""
+		name = el.CurrentName or ""
+		if el.CurrentControlType != 50003:  # ComboBox
+			return name
+		value = ""
+		for prop in (30045, 30093):  # Value.Value、LegacyIAccessible.Value
+			try:
+				value = el.GetCurrentPropertyValue(prop) or ""
+			except comtypes.COMError:
+				value = ""
+			if isinstance(value, str) and value:
+				break
+		if not isinstance(value, str) or not value or value == name:
+			return name
+		return f"{name} {value}" if name else value
 
 	def _textPattern(self, el):
 		"""el 或它往上第一個有 TextPattern 的（最多 15 層）。"""
@@ -246,12 +582,21 @@ class Grabber:
 		except Exception:
 			return None
 
-	@staticmethod
-	def _elRect(el):
+	def _elRect(self, el):
+		"""元件的位置，切掉超出上一層（清單捲動的範圍）的部分：LINE 的長訊息捲到一半時，外框不畫到對話區外面。"""
 		try:
 			r = el.CurrentBoundingRectangle
-			if r.right > r.left and r.bottom > r.top:
-				return [(r.left, r.top, r.right - r.left, r.bottom - r.top)]
+			left, top, right, bottom = r.left, r.top, r.right, r.bottom
+			try:
+				parent = self.walker.GetParentElement(el)
+				p = parent.CurrentBoundingRectangle if parent else None
+			except comtypes.COMError:
+				p = None
+			if p is not None and p.right > p.left and p.bottom > p.top:
+				left, top = max(left, p.left), max(top, p.top)
+				right, bottom = min(right, p.right), min(bottom, p.bottom)
+			if right > left and bottom > top:
+				return [(left, top, right - left, bottom - top)]
 		except Exception:
 			pass
 		return []
@@ -406,6 +751,14 @@ class Grabber:
 			rects = self._elRect(cur[1])
 			if rects and not self._sameElementAt(cur[1], rects[0]):
 				return Result("rects", text=cur, origin="stale")
+			# 用鍵盤換了下拉式選單選的項目：大字跟著換
+			try:
+				text = self._elText(cur[1])
+			except comtypes.COMError:
+				text = cur[2]
+			if text and text != cur[2]:
+				self.cur = ("el", cur[1], text)
+				return Result("grab", text=text, rects=rects, origin="mouse")
 			return Result("rects", rects=rects)
 		_kind, rng, host, unit = cur
 		rects = self._visible(rng, host)
@@ -436,10 +789,17 @@ class Grabber:
 			return False
 
 	def _sameElementAt(self, el, rect):
-		x, y = self._center(rect)
+		left, top, w, h = rect
+		x, y = left + w // 2, top + h // 2  # 整個元件：看正中間（字的那一行才看行首）
 		try:
 			at = self.uia.ElementFromPoint(self.UIA.tagPOINT(x, y))
-			return bool(at) and bool(self.uia.CompareElements(at, el))
+			if not at:
+				return False
+			if self.uia.CompareElements(at, el):
+				return True
+			# 蓋著透明外框的（LINE）：照抓字時的方法找到的才算
+			inner = self._hitInside(at, x, y)
+			return inner is not None and bool(self.uia.CompareElements(inner, el))
 		except comtypes.COMError:
 			return False
 

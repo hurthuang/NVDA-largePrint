@@ -34,8 +34,10 @@ from core.text import cleanText, locateCaret  # noqa: E402
 
 import grab  # noqa: E402
 import highlight  # noqa: E402
+import magnifier  # noqa: E402
 import settingsdlg  # noqa: E402
 import voice  # noqa: E402
+from version import VERSION  # noqa: E402
 
 APP_NAME = "大字顯示"
 DATA_DIR = os.path.join(os.environ.get("APPDATA") or HERE, "LargePrintApp")
@@ -69,6 +71,9 @@ DEFAULTS = {
 	"highlightWidth": "thick",  # thin、medium、thick、heavy
 	"highlightFill": False,  # 框裡加半透明底色（像螢光筆）
 	"moveMouse": True,  # 鍵盤往前後一行、一路念下去時，滑鼠游標移到那一行
+	"followCaret": True,  # 用鍵盤時大字跟著：打字時游標那一行、方向鍵／Tab 選到的項目
+	"magnifyComposition": True,  # 記事本、LINE 這類讀不到組字的：把組字那一塊畫面放大
+	"magnifyScale": 0,  # 組字放大幾倍；0＝自動（放大後的字跟大字差不多大）
 	"voice": "",  # 語音名稱；空的＝自動選中文（台灣）的語音
 	"rate": 0,  # 語速 -10～10
 }
@@ -101,6 +106,7 @@ HOTKEYS = [
 	("smaller", VK_OEM_MINUS, "字縮小"),
 	("unit", ord("P"), "一行／整段"),
 	("settings", ord("O"), "設定"),
+	("quit", ord("Q"), "結束大字顯示"),
 ]
 
 log = logging.getLogger("largePrint.app")
@@ -140,6 +146,22 @@ def cursorPos():
 	return p.x, p.y
 
 
+class LASTINPUTINFO(ctypes.Structure):
+	_fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+
+def lastInputTick():
+	"""最後一次按鍵盤、動滑鼠的時間（GetTickCount 的值）。不用鍵盤掛鉤，只知道「有輸入」。"""
+	info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+	ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
+	return info.dwTime
+
+
+# 按了鍵（或點了滑鼠、滾輪）之後多久內，游標那一行變了就跟過去（秒）
+CARET_WINDOW = 1.5
+CARET_POLL = 0.12
+
+
 class Controller(wx.Frame):
 	"""看不見的主視窗：收快速鍵、跟著滑鼠、管大字視窗。也是 core.frame 的 host。"""
 
@@ -159,9 +181,27 @@ class Controller(wx.Frame):
 		self._hideAt = None  # 停在沒有字的地方：到這個時間就收起大字
 		self._reading = False  # Ctrl+Alt+S：從這一行一路念下去
 		self._waitMove = False  # 念完一行，等下一行抓回來
+		# 打字時跟著游標：mode 是 "caret" 時大字顯示游標那一行、標出游標，視窗避開那一行（不是避開滑鼠）
+		self._mode = "mouse"
+		self._caretKey = None  # 上次看到的（哪個輸入框, 那一行的字, 游標位置）：變了才跟過去
+		self._caretOff = None
+		self._caretRects = []
+		self._inputTick = lastInputTick()
+		self._inputAt = 0.0  # 最後一次不是移動滑鼠的輸入（按鍵、點一下、滾輪）
+		self._caretPolledAt = 0.0
+		# 選字：候選字出現前顯示的（字, 游標, 位置），收起來時換回去；_candText 是候選字那一則
+		self._candSaved = None
+		self._candText = None
 		coreFrame.setHost(self)
 		self.frame = coreFrame.BigTextFrame(self, APP_NAME)
 		self.highlight = highlight.Highlight(self._highlightOptions)
+		self.magnifier = magnifier.Magnifier(self._overlayHwnds)
+		self._magHidFrame = False  # 組字放大時把大字視窗收起來了，放大結束要再顯示
+		# 沒有組字小視窗的程式：開始組字時的 (視窗, 游標那一行, 系統游標 x, y)、系統游標上次移動、上次讀到游標那一行的時間
+		self._compBase = None
+		self._sysCaretAt = (0, 0, 0.0)
+		self._caretResAt = 0.0
+		self._caretComp = None
 		self.voice = voice.Voice(self.settings["voice"], self.settings["rate"])
 		self._dialog = None
 		self.grabber = grab.Grabber(lambda res: wx.CallAfter(self._result, res))
@@ -181,6 +221,7 @@ class Controller(wx.Frame):
 		self.highlightTimer.Start(300)
 		if self.settings["zhuyin"]:
 			zhuyin.preload()
+		self.grabber.caret()  # 記下現在游標在哪，之後變了才跟過去
 		self._show(_("大字顯示已開啟。滑鼠指到字就會用大字顯示；Ctrl+Alt+PageDown 下一行，Ctrl+Alt+S 從這裡念下去，Ctrl+Alt+Z 開關。"))
 
 	# ---- core.frame 要的 ----
@@ -192,22 +233,30 @@ class Controller(wx.Frame):
 			return "", "", "", None
 		mode = "整段" if self.settings["paragraph"] else ""
 		if self.browseIndex is None:
-			return self.history[-1], mode, "", None
+			caret = self._caretOff if self._mode == "caret" else None
+			return self.history[-1], mode, "", caret
 		text = self.history[self.browseIndex]
 		label = _("item {index}/{count}").format(index=self.browseIndex + 1, count=len(self.history))
 		return text, "　".join(s for s in (mode, label) if s), "", None
 
 	def _recentMouse(self):
+		if self._mode == "caret" and self._caretRects:
+			return None  # 打字時：大字視窗避開游標那一行，不是滑鼠
 		return self._lastPos or cursorPos()
 
 	def composing(self):
 		return False
 
 	def focusSpan(self):
-		return None
+		if self._mode != "caret" or not self._caretRects:
+			return None
+		return min(r[1] for r in self._caretRects), max(r[1] + r[3] for r in self._caretRects)
 
 	def focusPoint(self):
-		return None
+		if self._mode != "caret" or not self._caretRects:
+			return None
+		left, top, w, h = self._caretRects[0]
+		return left + w // 2, top + h // 2
 
 	def gettext(self, s):
 		return TRANSLATION.gettext(s)
@@ -223,7 +272,86 @@ class Controller(wx.Frame):
 	# ---- 顯示 ----
 	def _refresh(self):
 		if self.active:
+			if self.magnifier.shown():
+				self._magHidFrame = True  # 組字放大中：放大結束再顯示
+				return
 			self.frame.update()
+
+	def _overlayHwnds(self):
+		"""組字放大時不要拍進去的視窗：大字視窗、外框。"""
+		return [self.frame.GetHandle(), self.highlight.border.GetHandle(), self.highlight.fill.GetHandle()]
+
+	def _checkComposition(self):
+		"""前景程式在組字、而且看得到組字小視窗（記事本、LINE 這類讀不到字的）：把那一塊放大顯示。"""
+		rect = None
+		if self.settings["magnifyComposition"]:
+			rect = magnifier.compositionRect() or self._caretComposition()
+		self._caretComp = rect
+		candShown = self._candText is not None and self.history and self.history[-1] == self._candText
+		if not rect or candShown or not self.active:
+			self._endMagnify()
+			return
+		left, top, w, h = rect
+		geo = coreFrame.displayGeometry()
+		scale = self.settings["magnifyScale"] or max(2.0, min(16.0, self.settings["fontSize"] / h))
+		pad = max(2, h // 6)
+		srcH = h + 2 * pad
+		srcW = max(w + 2 * pad, int(geo.width / scale))
+		# 前面留一點已經打好的字，組字的字整個放得下；太長就顯示最後面
+		srcL = left - min(int(srcW * 0.3), max(pad, srcW - w - pad))
+		destH = min(geo.height // 2, int(srcH * scale))
+		pos = self.settings["position"]
+		atTop = pos == "top" or (pos != "bottom" and top + h // 2 >= geo.y + geo.height // 2)
+		destY = geo.y if atTop else geo.y + geo.height - destH
+		if self.frame.IsShown():
+			self.frame.Hide()
+			self._magHidFrame = True
+		self.magnifier.show((srcL, top - pad, srcW, srcH), (geo.x, destY, geo.width, destH), scale)
+
+	def _caretComposition(self):
+		"""沒有組字小視窗的程式（LINE）：系統游標往後移了，UIA 讀到的游標那一行卻沒變，就是在組字。
+		組字的範圍是從開始組字時的游標位置到現在的游標位置。"""
+		c = magnifier.systemCaret()
+		if not c or self._caretKey is None:
+			self._compBase = None
+			return None
+		hwnd, x, y, cw, ch = c
+		now = time.monotonic()
+		if self._compBase is None or self._compBase[:2] != (hwnd, self._caretKey):
+			# 游標那一行變了（選好字送出、方向鍵、打英文）：從這裡重新量
+			self._compBase = (hwnd, self._caretKey, x, y)
+			self._sysCaretAt = (x, y, now)
+			return None
+		if (x, y) != self._sysCaretAt[:2]:
+			self._sysCaretAt = (x, y, now)
+		bx, by = self._compBase[2:]
+		if (x, y) == (bx, by):
+			return None
+		if self._caretResAt < self._sysCaretAt[2] + 0.05:
+			return self._caretComp  # UIA 還沒讀到游標動之後的那一行：先維持原狀
+		if not magnifier.imeChinese(hwnd):
+			return None
+		h = self._textHeight(hwnd, y, ch)
+		if y == by and x > bx:
+			return (bx, y, x - bx, h)
+		return (x - 4 * h, y, 4 * h, h)
+
+	def _textHeight(self, hwnd, y, ch):
+		"""組字那一行的字高：UIA 讀到的游標那一行的高度；量不到用系統游標的高度或一般字高。"""
+		for left, top, w, h in self._caretRects:
+			if top - 4 <= y <= top + h and 8 <= h <= 80:
+				return h
+		if ch >= 8:
+			return ch
+		return round(22 * magnifier.dpiScale(hwnd))
+
+	def _endMagnify(self):
+		if self.magnifier.shown():
+			self.magnifier.hide()
+		if self._magHidFrame:
+			self._magHidFrame = False
+			if self.history:
+				self._refresh()
 
 	def _show(self, text, force=False):
 		"""顯示一句（抓到的字、自己的提示）。force：跟上一句一樣也重新顯示（鍵盤往下一行時）。"""
@@ -255,6 +383,17 @@ class Controller(wx.Frame):
 			return
 		pos = cursorPos()
 		now = time.monotonic()
+		tick = lastInputTick()
+		if tick != self._inputTick:
+			self._inputTick = tick
+			if pos == self._lastPos:
+				self._inputAt = now  # 滑鼠沒動卻有輸入：按鍵、點一下或滾輪
+		if (self.settings["followCaret"] and now - self._inputAt < CARET_WINDOW
+				and now - self._caretPolledAt >= CARET_POLL):
+			self._caretPolledAt = now
+			self.grabber.caret(self._unit())
+		if self.settings["followCaret"] and (now - self._inputAt < 3 or self.magnifier.shown()):
+			self._checkComposition()
 		if pos != self._lastPos:
 			self._lastPos = pos
 			self._movedAt = now
@@ -290,7 +429,11 @@ class Controller(wx.Frame):
 				self._hideAt = self._movedAt + hideMs / 1000
 			return
 		self._hideAt = None
+		wasCaret = self._mode == "caret"
+		self._mode = "mouse"
 		same = self.history and self.browseIndex is None and self.history[-1] == text
+		if same and wasCaret:
+			self._refresh()  # 同一行從跟著游標換回跟著滑鼠：拿掉游標
 		if same and self.frame.IsShown():
 			self._showHighlight(res.rects)
 			return
@@ -309,6 +452,7 @@ class Controller(wx.Frame):
 		if not text:
 			return
 		self._hideAt = None
+		self._mode = "mouse"
 		self._show(text, force=True)
 		self._showHighlight(res.rects)
 		if self.settings["moveMouse"] and res.rects:
@@ -334,13 +478,114 @@ class Controller(wx.Frame):
 			# 原本那一行捲走了：外框收起來；滑鼠下面現在是別的字，重新抓（一路念下去時不打斷）
 			self.highlight.hide()
 			self.grabber.cur = None
-			if not self._reading:
-				self._probed = None
+			if not self._reading and self._mode != "caret":
+				self._probed = None  # 打字時不改抓滑鼠下面的字
 			return
 		if self.frame.IsShown():
 			self._showHighlight(res.rects)
 		else:
 			self.highlight.hide()
+
+	def _result_caret(self, res):
+		"""用鍵盤時：游標那一行（或游標位置）、焦點換了，而且剛剛有按鍵，就換成顯示游標那一行或焦點的名稱。"""
+		if res.key is None:
+			return  # 焦點不在輸入框（或是密碼欄）
+		self._caretResAt = time.monotonic()
+		changed = res.key != self._caretKey
+		self._caretKey = res.key
+		if not changed or not self.settings["followCaret"] or time.monotonic() - self._inputAt > CARET_WINDOW:
+			return
+		if res.caret is None:
+			text, off = self._clean(res.text), None  # 按鈕、清單項目這類：只有名稱，沒有游標
+			if not text:
+				return
+		else:
+			text, off = self._cleanCaret(res.text, res.caret)
+		if self._reading:
+			self._stopReading()
+		elif self.voice.speaking():
+			self.voice.stop()
+		self._candSaved = self._candText = None  # 選好字了：顯示送出後的那一行
+		self._mode = "caret"
+		self._caretOff = off
+		self._caretRects = res.rects
+		self.grabber.cur = res.cur
+		self._hideAt = None
+		self._jumpToCaret = True  # 一行很長、分好幾頁時，翻到游標那一頁
+		if self.history and self.browseIndex is None and self.history[-1] == text:
+			self._refresh()  # 同一行，只有游標動了
+		else:
+			self._show(text)
+		self._showHighlight(res.rects)
+
+	def _result_cand(self, res):
+		"""選字：上面一行是游標那一行，下面一行是這一頁的候選字（1家　2加…），選到的反白。"""
+		if not self.settings["followCaret"]:
+			return
+		self._endMagnify()  # 候選字出來了：換顯示候選字
+		viewing = self.history and self.browseIndex is None
+		if self._candSaved is None or not (viewing and self.history[-1] == self._candText):
+			if self._mode == "caret" and viewing:
+				self._candSaved = (self.history[-1], self._caretOff, list(self._caretRects))
+			else:
+				self._candSaved = ("", None, [])
+		if res.line is not None:
+			# 剛讀到的游標那一行（含組字中的字）比之前記下的新
+			body, caretAt = self._cleanCaret(res.line.text, res.line.caret)
+			self._candSaved = (body, caretAt, list(res.line.rects))
+			self.grabber.cur = res.line.cur
+		first, off, rects = self._candSaved
+		labels = [f"{i + 1}{s}" for i, s in enumerate(res.labels)]
+		if first.strip() or off is not None:
+			head = first + "\n"
+			c = off if isinstance(off, int) else len(first)
+		else:
+			head, c = "", None
+		text = head + "　".join(labels)
+		if self._reading:
+			self._stopReading()
+		elif self.voice.speaking():
+			self.voice.stop()
+		self._mode = "caret"
+		# 候選字一行放不下時，排版只取選到的字附近的幾個（core.frame）
+		self._caretOff = (c, 0, 0, None, (labels, res.index, len(head)))
+		self._caretRects = rects + res.rects  # 大字視窗避開游標那一行和候選字視窗
+		self._hideAt = None
+		self._jumpToCaret = False
+		if viewing and self.history[-1] == self._candText:
+			self.history[-1] = text
+			self.pageIndex = 0
+			self._refresh()
+		else:
+			self._show(text, force=True)
+		self._candText = text
+		if res.line is not None:
+			self._showHighlight(rects)
+
+	def _result_candEnd(self, res):
+		"""候選字收起來（按 Esc、選好字）：換回原本游標那一行。選好字的話，接著的游標那一行會再更新。"""
+		saved, self._candSaved = self._candSaved, None
+		candText, self._candText = self._candText, None
+		if saved is None or self._mode != "caret" or not self.history or self.browseIndex is not None:
+			return
+		if self.history[-1] != candText:
+			return  # 已經換顯示別的了
+		first, off, rects = saved
+		self._caretOff, self._caretRects = off, rects
+		if first:
+			self.history[-1] = first
+			self._refresh()
+		else:
+			self.history.pop()
+			self._hideFrame()
+
+	@staticmethod
+	def _cleanCaret(text, off):
+		"""整理字（同 _clean，但不去掉開頭的空白），游標位置跟著換算。"""
+		def norm(s):
+			return cleanText(s or "").replace("\r\n", "\n").replace("\r", "\n")
+		body = norm(text).rstrip("\n\r\v\f  ")
+		return body, min(len(norm((text or "")[:off])), len(body))
 
 	def _showHighlight(self, rects):
 		if self.settings["highlight"] and self.frame.IsShown():
@@ -573,6 +818,11 @@ class Controller(wx.Frame):
 			self._settingsMtime = self._mtime()
 		subprocess.Popen(["notepad.exe", SETTINGS_FILE])
 
+	def cmd_quit(self):
+		if self._dialog:
+			return  # 設定對話框開著：先關掉它
+		wx.CallAfter(self.quit)  # 等快速鍵的事件處理完再關
+
 	def quit(self):
 		self.mouseTimer.Stop()
 		self.speakTimer.Stop()
@@ -586,6 +836,7 @@ class Controller(wx.Frame):
 		self.tray.Destroy()
 		self.frame.Destroy()
 		self.highlight.Destroy()
+		self.magnifier.destroy()
 		zhuyin.unloadFont()
 		self.Destroy()
 
@@ -614,7 +865,7 @@ class Tray(wx.adv.TaskBarIcon):
 	def __init__(self, ctl):
 		super().__init__()
 		self.ctl = ctl
-		self.SetIcon(makeIcon(), APP_NAME)
+		self.SetIcon(makeIcon(), f"{APP_NAME} {VERSION}")
 		# 在圖示上點兩下：開設定
 		self.Bind(wx.adv.EVT_TASKBAR_LEFT_DCLICK, lambda evt: wx.CallAfter(ctl.cmd_settings))
 
@@ -632,7 +883,7 @@ class Tray(wx.adv.TaskBarIcon):
 			("設定…\tCtrl+Alt+O", self.ctl.cmd_settings),
 			("設定檔（進階，用記事本開）", self.ctl.openSettingsFile),
 			None,
-			("結束", self.ctl.quit),
+			("結束\tCtrl+Alt+Q", self.ctl.cmd_quit),
 		]
 		for it in items:
 			if it is None:
@@ -650,6 +901,7 @@ def main():
 		filename=LOG_FILE, filemode="w", encoding="utf-8", level=logging.INFO,
 		format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 	)
+	log.info("Large Print app %s", VERSION)
 	app = wx.App(False)
 	checker = wx.SingleInstanceChecker("LargePrintApp-" + wx.GetUserId())
 	if checker.IsAnotherRunning():

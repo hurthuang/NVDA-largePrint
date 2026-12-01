@@ -15,7 +15,8 @@ HIGHLIGHT_COLOURS = [
 	("#0080FF", "藍色"),
 	("#FF8000", "橘色"),
 ]
-HIGHLIGHT_WIDTHS = [("thin", "細"), ("medium", "中"), ("thick", "粗"), ("heavy", "很粗")]
+MAGNIFY_SCALES = [2, 3, 4, 5, 6, 8, 10, 12]
+HIGHLIGHT_WIDTHS =[("thin", "細"), ("medium", "中"), ("thick", "粗"), ("heavy", "很粗")]
 
 
 class LabeledSizer:
@@ -66,6 +67,16 @@ class SettingsDialog(wx.Dialog):
 		self.hide = h.addLabeledControl("停在沒有字的地方多久收起大字（毫秒，0＝不收）(&K)：", wx.SpinCtrl, min=0, max=10000, initial=c["hideMs"])
 		self.moveMouse = h.addItem(wx.CheckBox(panel, label="鍵盤換行、一路念下去時，滑鼠游標移到那一行(&M)"))
 		self.moveMouse.SetValue(c["moveMouse"])
+		self.followCaret = h.addItem(wx.CheckBox(panel, label="用鍵盤時，大字跟著游標：打字的那一行、方向鍵或 Tab 選到的項目(&G)"))
+		self.followCaret.SetValue(c["followCaret"])
+		self.magnifyComposition = h.addItem(wx.CheckBox(panel, label="記事本、LINE 這類讀不到組字的程式：把組字那一塊畫面放大(&C)"))
+		self.magnifyComposition.SetValue(c["magnifyComposition"])
+		self.magnifyScales = [0] + MAGNIFY_SCALES
+		if c["magnifyScale"] not in self.magnifyScales:
+			self.magnifyScales.append(c["magnifyScale"])
+		self.magnifyScale = h.addLabeledControl("組字放大幾倍(&X)：", wx.Choice,
+			choices=["自動（跟大字差不多大）"] + [f"{s} 倍" for s in self.magnifyScales[1:]])
+		self.magnifyScale.SetSelection(self.magnifyScales.index(c["magnifyScale"]))
 
 		h.heading("外框")
 		self.highlight = h.addItem(wx.CheckBox(panel, label="在原文上框出大字顯示的那一行(&R)"))
@@ -134,6 +145,9 @@ class SettingsDialog(wx.Dialog):
 		c["dwellMs"] = self.dwell.GetValue()
 		c["hideMs"] = self.hide.GetValue()
 		c["moveMouse"] = self.moveMouse.GetValue()
+		c["followCaret"] = self.followCaret.GetValue()
+		c["magnifyComposition"] = self.magnifyComposition.GetValue()
+		c["magnifyScale"] = self.magnifyScales[self.magnifyScale.GetSelection()]
 		c["highlight"] = self.highlight.GetValue()
 		c["highlightColor"] = self.hlColours[self._hlColourSel][0]
 		c["highlightWidth"] = HIGHLIGHT_WIDTHS[self.hlWidth.GetSelection()][0]
