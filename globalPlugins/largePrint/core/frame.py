@@ -260,19 +260,34 @@ class BigTextFrame(wx.Frame):
 			cands = parts[4] if len(parts) > 4 else None
 			if cands:
 				# 候選字：只放選到的字附近、一行放得下的那幾個，選字移動時跟著捲動
-				labels, si, offset = cands
-				sep = "　"
-				maxW = geo.width - 2 * margin
+				labels, si, offset = cands[:3]
+				vertical = len(cands) > 3 and cands[3]
+				if vertical:
+					# 直排（跟微軟注音的選字框一樣，一個候選字一行）：放得下幾行就放幾個
+					sep = "\n"
+					dc.SetFont(makeFont(max(16, size // 3)))
+					statusH = dc.GetTextExtent("國")[1]
+					dc.SetFont(makeFont(size, main=True))
+					setCharSpacing(dc, self.charPx)
+					maxH = geo.height * conf()["heightPercent"] // 100
+					head = text[:offset].rstrip("\n")
+					headLines = len(wrapText(dc, head, geo.width - 2 * margin, keepSpaces=True)) if head else 0
+					rows = max(1, (maxH - 2 * margin - statusH) // self.lineH - headLines)
+					start = max(0, si - rows + 1)
+					end = min(len(labels), start + rows)
+				else:
+					sep = "　"
+					maxW = geo.width - 2 * margin
 
-				def width(a, b):
-					return dc.GetTextExtent(sep.join(labels[a:b]))[0]
+					def width(a, b):
+						return dc.GetTextExtent(sep.join(labels[a:b]))[0]
 
-				start = 0
-				while start < si and width(start, si + 1) > maxW:
-					start += 1
-				end = si + 1
-				while end < len(labels) and width(start, end + 1) <= maxW:
-					end += 1
+					start = 0
+					while start < si and width(start, si + 1) > maxW:
+						start += 1
+					end = si + 1
+					while end < len(labels) and width(start, end + 1) <= maxW:
+						end += 1
 				text = text[:offset] + sep.join(labels[start:end])
 				s0 = offset + len(sep.join(labels[start:si])) + (1 if si > start else 0)
 				selSpan = (s0, s0 + len(labels[si]))

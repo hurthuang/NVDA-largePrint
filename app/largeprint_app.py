@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import subprocess
+import webbrowser
 import sys
 import time
 
@@ -32,10 +33,12 @@ from core import zhuyin  # noqa: E402
 from core.colours import parseColour  # noqa: E402
 from core.text import cleanText, locateCaret  # noqa: E402
 
+import autostart  # noqa: E402
 import grab  # noqa: E402
 import highlight  # noqa: E402
 import magnifier  # noqa: E402
 import settingsdlg  # noqa: E402
+import updater  # noqa: E402
 import voice  # noqa: E402
 from version import VERSION  # noqa: E402
 
@@ -73,6 +76,8 @@ DEFAULTS = {
 	"moveMouse": True,  # 鍵盤往前後一行、一路念下去時，滑鼠游標移到那一行
 	"followCaret": True,  # 用鍵盤時大字跟著：打字時游標那一行、方向鍵／Tab 選到的項目
 	"magnifyComposition": True,  # 記事本、LINE 這類讀不到組字的：把組字那一塊畫面放大
+	"candVertical": True,  # 候選字直排（跟微軟注音的選字框一樣）；False＝橫排
+	"checkUpdates": True,  # 一天查一次有沒有新版
 	"magnifyScale": 0,  # 組字放大幾倍；0＝自動（放大後的字跟大字差不多大）
 	"voice": "",  # 語音名稱；空的＝自動選中文（台灣）的語音
 	"rate": 0,  # 語速 -10～10
@@ -207,6 +212,11 @@ class Controller(wx.Frame):
 		self.grabber = grab.Grabber(lambda res: wx.CallAfter(self._result, res))
 		self._registerHotkeys()
 		self.tray = Tray(self)
+		# 自動更新：開啟後 15 秒查一次（一天最多一次），有新版就在通知區跳提示
+		self.updateState = updater.State(os.path.join(DATA_DIR, "update.json"))
+		self.newVersion = None
+		self._download = None
+		wx.CallLater(15000, self._autoCheckUpdate)
 		self.mouseTimer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._onMouseTimer, self.mouseTimer)
 		self.mouseTimer.Start(40)
@@ -221,6 +231,7 @@ class Controller(wx.Frame):
 		self.highlightTimer.Start(300)
 		if self.settings["zhuyin"]:
 			zhuyin.preload()
+		autostart.sync()
 		self.grabber.caret()  # 記下現在游標在哪，之後變了才跟過去
 		self._show(_("大字顯示已開啟。滑鼠指到字就會用大字顯示；Ctrl+Alt+PageDown 下一行，Ctrl+Alt+S 從這裡念下去，Ctrl+Alt+Z 開關。"))
 
@@ -547,8 +558,8 @@ class Controller(wx.Frame):
 		elif self.voice.speaking():
 			self.voice.stop()
 		self._mode = "caret"
-		# 候選字一行放不下時，排版只取選到的字附近的幾個（core.frame）
-		self._caretOff = (c, 0, 0, None, (labels, res.index, len(head)))
+		# 排版只取選到的字附近、放得下的幾個；直排一個一行，跟微軟注音的選字框一樣（core.frame）
+		self._caretOff = (c, 0, 0, None, (labels, res.index, len(head), self.settings["candVertical"]))
 		self._caretRects = rects + res.rects  # 大字視窗避開游標那一行和候選字視窗
 		self._hideAt = None
 		self._jumpToCaret = False
@@ -788,11 +799,13 @@ class Controller(wx.Frame):
 		try:
 			dlg.Raise()
 			ok = dlg.ShowModal() == wx.ID_OK
+			applied = dlg.applied
 		finally:
 			self._dialog = None
 			dlg.Destroy()
 		if not ok:
-			self.settings = old
+			if not applied:
+				self.settings = old  # 按過「套用」的已經存了，取消不還原
 			return
 		self._applySettings()
 
@@ -817,6 +830,78 @@ class Controller(wx.Frame):
 			saveSettings(self.settings)
 			self._settingsMtime = self._mtime()
 		subprocess.Popen(["notepad.exe", SETTINGS_FILE])
+
+	# ---- 自動更新 ----
+	def _autoCheckUpdate(self):
+		if self.settings["checkUpdates"] and updater.due(self.updateState):
+			updater.checkAsync(VERSION, lambda info, err: wx.CallAfter(self._onUpdateChecked, info, err, False))
+
+	def cmd_checkUpdate(self):
+		"""通知區選單「檢查更新」：馬上查，查完一定告訴使用者結果。"""
+		if self.newVersion:
+			self.cmd_update()
+			return
+		updater.checkAsync(VERSION, lambda info, err: wx.CallAfter(self._onUpdateChecked, info, err, True))
+
+	def _onUpdateChecked(self, info, err, manual):
+		if err is None:
+			self.updateState.set("checkedAt", time.time())
+		if info:
+			self.newVersion = info
+			if manual:
+				self.cmd_update()
+			else:
+				self.tray.ShowBalloon(f"{APP_NAME}有新版 {info['version']}",
+					"點這裡更新。也可以在通知區的「大」圖示按右鍵，選「更新」。")
+			return
+		if manual:
+			if err is not None:
+				wx.MessageBox(f"查不到新版的資訊（網路沒有連上？）。\n\n{err}", APP_NAME, wx.ICON_WARNING)
+			else:
+				wx.MessageBox(f"已經是最新版（{VERSION}）。", APP_NAME)
+
+	def cmd_update(self):
+		"""下載新版、換掉舊檔案、重新開啟。"""
+		info = self.newVersion
+		if not info or self._download or self._dialog:
+			return
+		if not updater.canSelfUpdate():
+			if wx.MessageBox(f"有新版 {info['version']}（現在是 {VERSION}）。\n\n"
+					"這一份不能自己更新（資料夾不能寫入）。要打開下載網頁嗎？",
+					APP_NAME, wx.YES_NO | wx.ICON_INFORMATION) == wx.YES:
+				webbrowser.open(info["page"])
+			return
+		mb = max(1, round((info.get("size") or 0) / 1048576))
+		if wx.MessageBox(f"要更新到 {info['version']} 嗎？（現在是 {VERSION}）\n\n"
+				f"會下載大約 {mb} MB。下載好以後，大字顯示會先關掉，換好新版再自動打開；設定不會變。",
+				APP_NAME, wx.YES_NO | wx.ICON_QUESTION) != wx.YES:
+			return
+		self._download = dl = updater.Download(info)
+		total = dl.total or 1
+		prog = wx.ProgressDialog(APP_NAME, "正在下載新版…", maximum=1000,
+			style=wx.PD_APP_MODAL | wx.PD_CAN_ABORT | wx.PD_AUTO_HIDE | wx.PD_ELAPSED_TIME)
+		try:
+			while not dl.done:
+				total = dl.total or total
+				pct = min(999, dl.progress * 1000 // max(1, total))
+				ok, _skip = prog.Update(pct, f"正在下載新版…（{dl.progress / 1048576:.1f} / {total / 1048576:.1f} MB）")
+				if not ok:
+					dl.cancelled = True
+					break
+				wx.MilliSleep(100)
+				wx.Yield()
+		finally:
+			prog.Destroy()
+		while not dl.done:
+			wx.MilliSleep(50)
+		self._download = None
+		if dl.cancelled:
+			return
+		if dl.error or not dl.newDir:
+			wx.MessageBox(f"更新失敗：{dl.error}\n\n可以到下載網頁自己下載新版。", APP_NAME, wx.ICON_WARNING)
+			return
+		updater.install(dl.newDir)
+		self.quit()
 
 	def cmd_quit(self):
 		if self._dialog:
@@ -868,6 +953,8 @@ class Tray(wx.adv.TaskBarIcon):
 		self.SetIcon(makeIcon(), f"{APP_NAME} {VERSION}")
 		# 在圖示上點兩下：開設定
 		self.Bind(wx.adv.EVT_TASKBAR_LEFT_DCLICK, lambda evt: wx.CallAfter(ctl.cmd_settings))
+		# 點「有新版」的提示：更新
+		self.Bind(wx.adv.EVT_TASKBAR_BALLOON_CLICK, lambda evt: wx.CallAfter(ctl.cmd_update))
 
 	def CreatePopupMenu(self):
 		m = wx.Menu()
@@ -882,6 +969,7 @@ class Tray(wx.adv.TaskBarIcon):
 			None,
 			("設定…\tCtrl+Alt+O", self.ctl.cmd_settings),
 			("設定檔（進階，用記事本開）", self.ctl.openSettingsFile),
+			(f"更新到 {self.ctl.newVersion['version']}…" if self.ctl.newVersion else "檢查更新…", self.ctl.cmd_checkUpdate),
 			None,
 			("結束\tCtrl+Alt+Q", self.ctl.cmd_quit),
 		]

@@ -6,6 +6,8 @@ import wx.lib.scrolledpanel
 from core.colours import colourHex, parseColour
 from core.settingsui import DisplaySettings, pickColour
 
+import autostart
+
 HIGHLIGHT_COLOURS = [
 	("text", "跟大字的字色一樣"),
 	("#FFFF00", "黃色"),
@@ -69,8 +71,11 @@ class SettingsDialog(wx.Dialog):
 		self.moveMouse.SetValue(c["moveMouse"])
 		self.followCaret = h.addItem(wx.CheckBox(panel, label="用鍵盤時，大字跟著游標：打字的那一行、方向鍵或 Tab 選到的項目(&G)"))
 		self.followCaret.SetValue(c["followCaret"])
-		self.magnifyComposition = h.addItem(wx.CheckBox(panel, label="記事本、LINE 這類讀不到組字的程式：把組字那一塊畫面放大(&C)"))
+		self.magnifyComposition = h.addItem(wx.CheckBox(panel, label="記事本、LINE 這類讀不到組字的程式：把組字那一塊畫面放大(&Q)"))
 		self.magnifyComposition.SetValue(c["magnifyComposition"])
+		self.candVertical = h.addLabeledControl("候選字排列(&2)：", wx.Choice,
+			choices=["直排（跟微軟注音的選字框一樣）", "橫排（一次看比較多個）"])
+		self.candVertical.SetSelection(0 if c["candVertical"] else 1)
 		self.magnifyScales = [0] + MAGNIFY_SCALES
 		if c["magnifyScale"] not in self.magnifyScales:
 			self.magnifyScales.append(c["magnifyScale"])
@@ -105,18 +110,26 @@ class SettingsDialog(wx.Dialog):
 		self.voice.SetSelection(self.voices.index(c["voice"]) if c["voice"] in self.voices else 0)
 		self.rate = h.addLabeledControl("語速（-10～10，0＝正常）(&Y)：", wx.SpinCtrl, min=-10, max=10, initial=c["rate"])
 
+		h.heading("開啟")
+		self.autostart = h.addItem(wx.CheckBox(panel, label="開機時自動開啟大字顯示(&1)"))
+		self.autostart.SetValue(autostart.enabled())
+		self.checkUpdates = h.addItem(wx.CheckBox(panel, label="自動檢查有沒有新版（一天一次，有新版會在通知區提示）(&3)"))
+		self.checkUpdates.SetValue(c["checkUpdates"])
+
 		panel.SetSizer(sizer)
 		panel.SetupScrolling(scroll_x=False)
 		outer = wx.BoxSizer(wx.VERTICAL)
 		outer.Add(panel, 1, wx.EXPAND | wx.ALL, 4)
-		outer.Add(self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, 8)
+		outer.Add(self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL | wx.APPLY), 0, wx.EXPAND | wx.ALL, 8)
 		self.SetSizer(outer)
 		# 高度不超過螢幕的八成，放不下就捲動
 		best = sizer.CalcMin()
 		area = wx.Display(wx.Display.GetFromWindow(self) if wx.Display.GetFromWindow(self) >= 0 else 0).GetClientArea()
 		self.SetSize(min(best.width + 60, area.width - 40), min(best.height + 120, area.height * 8 // 10))
 		self.CentreOnScreen()
+		self.applied = False  # 按過「套用」：取消時不用還原
 		self.Bind(wx.EVT_BUTTON, self._onOk, id=wx.ID_OK)
+		self.Bind(wx.EVT_BUTTON, self._onApply, id=wx.ID_APPLY)
 
 	def _onHlColour(self, evt):
 		keys = [k for k, _l in self.hlColours]
@@ -136,9 +149,19 @@ class SettingsDialog(wx.Dialog):
 		self.hlColour.SetSelection(self._hlColourSel)
 
 	def _onOk(self, evt):
+		if self._save():
+			self.EndModal(wx.ID_OK)
+
+	def _onApply(self, evt):
+		"""存起來、馬上生效，視窗不關（邊調邊看大字）。"""
+		if self._save():
+			self.applied = True
+			self.ctl._applySettings()
+
+	def _save(self):
 		ask = lambda msg: wx.MessageBox(msg, "大字顯示", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self) == wx.YES  # noqa: E731
 		if not self.disp.isValid(ask):
-			return
+			return False
 		c = self.ctl.settings
 		self.disp.save(c)
 		c["paragraph"] = self.unit.GetSelection() == 1
@@ -147,6 +170,7 @@ class SettingsDialog(wx.Dialog):
 		c["moveMouse"] = self.moveMouse.GetValue()
 		c["followCaret"] = self.followCaret.GetValue()
 		c["magnifyComposition"] = self.magnifyComposition.GetValue()
+		c["candVertical"] = self.candVertical.GetSelection() == 0
 		c["magnifyScale"] = self.magnifyScales[self.magnifyScale.GetSelection()]
 		c["highlight"] = self.highlight.GetValue()
 		c["highlightColor"] = self.hlColours[self._hlColourSel][0]
@@ -154,4 +178,7 @@ class SettingsDialog(wx.Dialog):
 		c["highlightFill"] = self.hlFill.GetValue()
 		c["voice"] = self.voices[self.voice.GetSelection()]
 		c["rate"] = self.rate.GetValue()
-		self.EndModal(wx.ID_OK)
+		c["checkUpdates"] = self.checkUpdates.GetValue()
+		if self.autostart.GetValue() != autostart.enabled():
+			autostart.setEnabled(self.autostart.GetValue())
+		return True

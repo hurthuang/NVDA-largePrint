@@ -60,6 +60,9 @@ NAME_TYPES = {
 	50035,  # HeaderItem
 }
 
+# 滑鼠指到時讀名稱、不讀文字範圍的：按鈕、勾選框、下拉式方塊、選項按鈕、分頁、分割按鈕
+CONTROL_TYPES = {50000, 50002, 50003, 50013, 50019, 50031}
+
 # 點在行和行之間、字的旁邊（離某一行不到一行高）：不算抓到，也不算沒有字，大字維持原本的
 KEEP = object()
 
@@ -88,6 +91,18 @@ def processName(pid):
 			_procNames.clear()
 		_procNames[pid] = name
 	return name
+
+
+def _hasText(text):
+	"""除了內嵌物件的佔位字元（U+FFFC）、零寬字元、空白以外還有字。"""
+	if not text:
+		return False
+	return any(not c.isspace() and c not in "\ufffc\u200b\u200c\u200d\u2060\ufeff" for c in text)
+
+
+def _visible(text):
+	"""看得到的字數（不算空白、佔位字元）。"""
+	return sum(1 for c in text or "" if not c.isspace() and c != "\ufffc")
 
 
 class Result:
@@ -308,8 +323,10 @@ class Grabber:
 			if processName(el.CurrentProcessId) in IME_HOSTS:
 				return res  # 候選字由 _onFocus 處理
 			ctype = el.CurrentControlType
-			if ctype == 50020 and el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
-				ctype = 50004  # 有焦點、有 TextPattern 的文字（Windows Terminal 的 TermControl）：當輸入框
+			if ctype in (50003, 50020) and el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
+				# 有焦點、有 TextPattern 的文字（Windows Terminal 的 TermControl）、
+				# 可以打字的下拉式方塊（Google Keep 的記事內容是 combobox）：當輸入框，讀游標那一行
+				ctype = 50004
 			if ctype not in (50004, 50030):  # Edit、Document
 				return self._focusName(res, el)
 			if not el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
@@ -415,6 +432,20 @@ class Grabber:
 			return res  # 例如權限比較高的視窗（系統管理員執行的程式、NVDA）
 		if not el:
 			return res
+		try:
+			# 可以打字的下拉式方塊（Google Keep 的記事）有 TextPattern：照文字讀
+			control = (el.CurrentControlType in CONTROL_TYPES and bool(el.CurrentName)
+				and not (el.CurrentControlType == 50003 and el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE)))
+		except comtypes.COMError:
+			control = False
+		if control:
+			# 按鈕、開關、勾選框這類：讀它的名稱。網頁裡的這類元件從文字範圍讀，
+			# 只會拿到旁邊標籤的一個字（Chrome 設定頁的開關）或佔位字元
+			res.text = self._elText(el) or None
+			if res.text:
+				self.cur = ("el", el, res.text)
+				res.rects = self._elRect(el)
+			return res
 		host, tp = self._textPattern(el)
 		if tp is not None:
 			try:
@@ -423,10 +454,15 @@ class Grabber:
 				rects = self._rects(rng)
 				where = self._where(rects, x, y, self._hostRect(self._document(host)))
 				if where == "hit":
-					self.cur = ("uia", rng, self._document(host), unit)
-					res.text, res.rects = rng.GetText(-1), rects
-					return res
-				if where == "near":
+					text = rng.GetText(-1)
+					if self._betterName(rng, el, x, y, text, res, host, unit):
+						return res
+					if _hasText(text):
+						self.cur = ("uia", rng, self._document(host), unit)
+						res.text, res.rects = text, rects
+						return res
+					# 只有內嵌物件的佔位字元（Chrome 設定頁的按鈕、連結、開關）：改讀元件的名稱
+				elif where == "near":
 					res.text = KEEP
 					return res
 				# 離字很遠（文件外面）：再看看是不是按鈕之類有名稱的
@@ -453,6 +489,104 @@ class Grabber:
 				self.cur = ("el", el, res.text)  # 按鈕之類：不能往下一行，外框照樣跟著捲動
 				res.rects = self._elRect(el)
 		return res
+
+	def _betterName(self, rng, el, x, y, text, res, host, unit):
+		"""這一行只讀到一兩個字或佔位字元（Chrome 設定頁：整份文件的 TextPattern 在元件裡切行切不好，
+		開關前面的說明只給第一個字）。依序改用：包住這段文字的元件名稱（說明文字是開關的名稱）、
+		滑鼠下有名稱的元件、整段文字。用了就填好 res、回傳 True。"""
+		visible = _visible(text)
+		if visible > 2:
+			return False
+		try:
+			enc = rng.GetEnclosingElement()
+			if enc is not None and enc.CurrentControlType in NAME_TYPES:
+				name = self._elText(enc) or ""
+				if _visible(name) > visible:
+					res.text, res.rects = name, self._elRect(enc)
+					self.cur = ("el", enc, name)
+					return True
+		except comtypes.COMError:
+			pass
+		count = [0]
+		inner = self._findAt(el, x, y, 0, count, 200) if el.CurrentControlType not in NAME_TYPES else None
+		if inner is None:
+			inner = self._hitInside(el, x, y, levels=2, budget=200)
+		if inner is not None:
+			name = self._elText(inner) or ""
+			if _visible(name) > visible:
+				res.text, res.rects = name, self._elRect(inner)
+				self.cur = ("el", inner, name)
+				return True
+		try:
+			para = rng.Clone()
+			para.ExpandToEnclosingUnit(UNIT_PARAGRAPH)
+			ptext = para.GetText(-1) or ""
+			if visible == 0 and 0 < _visible(ptext) <= 400:  # 只有佔位字元；短短一行字（段落最後一行）不換成整段
+				rects = self._rects(para)
+				if self._where(rects, x, y, self._hostRect(self._document(host))) == "hit":
+					res.text, res.rects = ptext, rects
+					self.cur = ("uia", para, self._document(host), unit)
+					return True
+		except comtypes.COMError:
+			pass
+		if visible == 0:
+			# Chrome／Brave 設定頁：ElementFromPoint 只給最外層的一大塊框，那一列藏在好幾層
+			# 大小是 0 的框底下，一層一層找不到。改成在這塊框裡一次找所有蓋住這一點、有名稱的元件
+			inner = self._namedAt(el, x, y)
+			if inner is not None:
+				name = self._elText(inner) or ""
+				if _visible(name) > 0:
+					res.text, res.rects = name, self._elRect(inner)
+					self.cur = ("el", inner, name)
+					return True
+		return False
+
+	def _namedAt(self, scope, x, y, limit=3000):
+		"""scope 底下蓋住 (x, y)、有名稱、看得到的元件裡面積最小的（NAME_TYPES）。"""
+		u = self.uia
+		try:
+			types = None
+			for t in NAME_TYPES:
+				c = u.CreatePropertyCondition(30003, t)
+				types = c if types is None else u.CreateOrCondition(types, c)
+			cond = u.CreateAndCondition(u.CreateNotCondition(u.CreatePropertyCondition(30005, "")), types)  # Name
+			cr = u.CreateCacheRequest()
+			for prop in (30001, 30003, 30005, 30022):  # BoundingRectangle、ControlType、Name、IsOffscreen
+				cr.AddProperty(prop)
+			found = scope.FindAllBuildCache(4, cond, cr)  # TreeScope_Descendants
+			n = found.Length
+		except (comtypes.COMError, AttributeError, TypeError):
+			return None
+		if n > limit:
+			return None
+		try:
+			sr = scope.CurrentBoundingRectangle
+			oneRow = 0 < sr.bottom - sr.top <= 200  # 一列的高度（放大 200% 時大約 120）
+		except comtypes.COMError:
+			oneRow = False
+		best, area = None, None
+		near, dist = None, None
+		for i in range(n):
+			try:
+				e = found.GetElement(i)
+				if e.CachedIsOffscreen or not e.CachedName:
+					continue
+				r = e.CachedBoundingRectangle
+				if not (r.top <= y < r.bottom):
+					continue
+				if r.left <= x < r.right:
+					a = (r.right - r.left) * (r.bottom - r.top)
+					if area is None or a < area:
+						best, area = e, a
+				elif oneRow:
+					# 同一列、不在滑鼠下：Chrome／Brave 設定頁「設定檔名稱和圖示」的字沒有名稱，
+					# 名稱掛在同一列右邊的箭頭連結上
+					dd = r.left - x if r.left > x else x - r.right
+					if dist is None or dd < dist:
+						near, dist = e, dd
+			except comtypes.COMError:
+				continue
+		return best if best is not None else near
 
 	def _hitInside(self, el, x, y, levels=4, budget=400):
 		"""往上幾層，在底下找蓋住 (x, y)、有名稱的元件（按鈕、清單項目、文字…）。
@@ -481,7 +615,7 @@ class Grabber:
 		return None
 
 	def _findAt(self, el, x, y, depth, count, budget):
-		if depth > 6:
+		if depth > 12:  # Chrome 設定頁的連結（自訂設定檔、管理 Google 帳戶）在文件底下第 9 層
 			return None
 		try:
 			c = self.walker.GetFirstChildElement(el)
@@ -491,8 +625,11 @@ class Grabber:
 			count[0] += 1
 			try:
 				r = c.CurrentBoundingRectangle
-				if r.left <= x < r.right and r.top <= y < r.bottom and not c.CurrentIsOffscreen:
-					if c.CurrentControlType in NAME_TYPES and c.CurrentName:
+				hit = r.left <= x < r.right and r.top <= y < r.bottom
+				# 大小是 0 的框（網頁排版用、看不見的外層）：裡面的元件還是可能蓋住這一點
+				empty = r.right <= r.left or r.bottom <= r.top
+				if (hit or empty) and not c.CurrentIsOffscreen:
+					if hit and c.CurrentControlType in NAME_TYPES and c.CurrentName:
 						return c
 					found = self._findAt(c, x, y, depth + 1, count, budget)
 					if found is not None:
@@ -506,7 +643,19 @@ class Grabber:
 	def _elText(el):
 		"""按鈕之類的名稱；下拉式選單的名稱是旁邊的標籤，選到的項目要另外讀值。"""
 		name = el.CurrentName or ""
-		if el.CurrentControlType != 50003:  # ComboBox
+		ctype = el.CurrentControlType
+		if ctype in (50000, 50002):  # Button、CheckBox：開關、勾選框加上開或關
+			try:
+				if el.GetCurrentPropertyValue(30041):  # IsTogglePatternAvailable
+					state = el.GetCurrentPropertyValue(30086)  # ToggleState
+					if state in (0, 1) and name:
+						if ctype == 50002:
+							return f"{name}（{'已勾選' if state == 1 else '沒勾選'}）"
+						return f"{name}（{'開' if state == 1 else '關'}）"
+			except comtypes.COMError:
+				pass
+			return name
+		if ctype != 50003:  # ComboBox
 			return name
 		value = ""
 		for prop in (30045, 30093):  # Value.Value、LegacyIAccessible.Value
