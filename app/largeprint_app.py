@@ -8,7 +8,6 @@ import gettext
 import json
 import logging
 import os
-import subprocess
 import webbrowser
 import sys
 import time
@@ -34,7 +33,9 @@ from core.colours import parseColour  # noqa: E402
 from core.text import cleanText, locateCaret  # noqa: E402
 
 import autostart  # noqa: E402
+import diagnostics  # noqa: E402
 import grab  # noqa: E402
+import hotkeys  # noqa: E402
 import highlight  # noqa: E402
 import magnifier  # noqa: E402
 import settingsdlg  # noqa: E402
@@ -46,6 +47,8 @@ APP_NAME = "大字顯示"
 DATA_DIR = os.path.join(os.environ.get("APPDATA") or HERE, "LargePrintApp")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 LOG_FILE = os.path.join(DATA_DIR, "app.log")
+# NVDA 的大字顯示附加元件在執行時建立的記號（globalPlugins/largePrint/__init__.py 的 ADDON_MUTEX）
+ADDON_MUTEX = r"Local\LargePrintNVDAAddon"
 
 # 鍵跟附加元件的設定一樣（core.frame 用），後面幾個是獨立版自己的
 DEFAULTS = {
@@ -73,6 +76,7 @@ DEFAULTS = {
 	"highlightColor": "text",  # text＝跟大字的字色一樣；或 #RRGGBB
 	"highlightWidth": "thick",  # thin、medium、thick、heavy
 	"highlightFill": False,  # 框裡加半透明底色（像螢光筆）
+	"dimOutside": 0,  # 外框以外的地方調暗幾 %（閱讀尺）；0＝不調暗
 	"moveMouse": True,  # 鍵盤往前後一行、一路念下去時，滑鼠游標移到那一行
 	"followCaret": True,  # 用鍵盤時大字跟著：打字時游標那一行、方向鍵／Tab 選到的項目
 	"magnifyComposition": True,  # 記事本、LINE 這類讀不到組字的：把組字那一塊畫面放大
@@ -81,11 +85,17 @@ DEFAULTS = {
 	"magnifyScale": 0,  # 組字放大幾倍；0＝自動（放大後的字跟大字差不多大）
 	"voice": "",  # 語音名稱；空的＝自動選中文（台灣）的語音
 	"rate": 0,  # 語速 -10～10
+	"hotkeys": {},  # 改過的快速鍵 {指令: ["Ctrl+Alt+]", …]}；沒寫的照 hotkeys.py 的預設
+	"askAboutAddon": True,  # NVDA 的大字顯示附加元件在執行時，問要不要關掉這個程式
+	"profiles": {},  # 多組設定 {名稱: 跟預設不一樣的設定}（上課、考試、外接螢幕…），從通知區選單換
 }
+# 這台電腦自己的設定：換一組、匯入設定檔都不動
+LOCAL_KEYS = ("profiles", "checkUpdates", "askAboutAddon")
+EXPORT_FORMAT = "LargePrintApp-settings"
 LIMITS = {
 	"fontSize": (16, 800), "heightPercent": (20, 100), "opacity": (50, 100),
 	"lineSpacing": (100, 300), "charSpacing": (0, 100), "dwellMs": (50, 3000), "hideMs": (0, 10000),
-	"rate": (-10, 10),
+	"rate": (-10, 10), "dimOutside": (0, 90),
 }
 
 # 介面文字跟 NVDA 附加元件共用翻譯檔（設定對話框的大字外觀那一段、狀態列的「第 1／2 頁」）
@@ -99,38 +109,55 @@ try:
 except OSError:
 	TRANSLATION = gettext.NullTranslations()
 
-MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
-VK_PRIOR, VK_NEXT, VK_OEM_PLUS, VK_OEM_MINUS = 0x21, 0x22, 0xBB, 0xBD
-# (代號, 虛擬鍵, 說明)；都是 Ctrl+Alt+鍵（避開 NVDA 的 Ctrl+Alt+方向鍵）
-HOTKEYS = [
-	("toggle", ord("Z"), "開關大字顯示"),
-	("speak", ord("S"), "念出來／停止"),
-	("next", VK_NEXT, "下一頁／下一行"),
-	("previous", VK_PRIOR, "上一頁／上一行"),
-	("bigger", VK_OEM_PLUS, "字放大"),
-	("smaller", VK_OEM_MINUS, "字縮小"),
-	("unit", ord("P"), "一行／整段"),
-	("settings", ord("O"), "設定"),
-	("quit", ord("Q"), "結束大字顯示"),
-]
 
 log = logging.getLogger("largePrint.app")
 
 
-def loadSettings():
-	c = dict(DEFAULTS)
-	try:
-		with open(SETTINGS_FILE, encoding="utf-8-sig") as f:
-			got = json.load(f)
+def cleanSettings(got, base=None):
+	"""設定檔讀進來的 dict → 完整的設定：看不懂、型別不對的鍵不要，數字限制在範圍內。"""
+	c = dict(base or DEFAULTS)
+	if isinstance(got, dict):
 		for k, v in got.items():
 			if k in DEFAULTS and type(v) is type(DEFAULTS[k]):
 				c[k] = v
+	for k, (lo, hi) in LIMITS.items():
+		c[k] = min(hi, max(lo, c[k]))
+	return c
+
+
+def loadSettings():
+	got = {}
+	try:
+		with open(SETTINGS_FILE, encoding="utf-8-sig") as f:
+			got = json.load(f)
 	except FileNotFoundError:
 		pass
 	except Exception:
 		log.warning("settings file unreadable, using defaults", exc_info=True)
-	for k, (lo, hi) in LIMITS.items():
-		c[k] = min(hi, max(lo, c[k]))
+	return cleanSettings(got)
+
+
+def addonRunning():
+	"""NVDA 的大字顯示附加元件在執行嗎（看它建立的記號）。"""
+	k = ctypes.windll.kernel32
+	k.OpenMutexW.restype = ctypes.c_void_p
+	h = k.OpenMutexW(0x00100000, False, ADDON_MUTEX)  # SYNCHRONIZE
+	if not h:
+		return False
+	k.CloseHandle(ctypes.c_void_p(h))
+	return True
+
+
+def snapshot(c):
+	"""一組設定要存的內容：跟預設不一樣的，不含這台電腦自己的設定。"""
+	return {k: v for k, v in c.items() if k not in LOCAL_KEYS and DEFAULTS.get(k) != v}
+
+
+def fromSnapshot(snap, current):
+	"""換成這一組：從預設開始套上這一組，這台電腦自己的設定照舊。"""
+	c = cleanSettings({k: v for k, v in (snap or {}).items() if k not in LOCAL_KEYS})
+	for k in LOCAL_KEYS:
+		c[k] = current[k]
 	return c
 
 
@@ -185,6 +212,8 @@ class Controller(wx.Frame):
 		self._probed = None
 		self._hideAt = None  # 停在沒有字的地方：到這個時間就收起大字
 		self._reading = False  # Ctrl+Alt+S：從這一行一路念下去
+		# Ctrl+Alt+L 鎖住：大字停在這一則，滑鼠、打字都不換（上一行、下一行、念出來照樣可以）
+		self.locked = False
 		self._waitMove = False  # 念完一行，等下一行抓回來
 		# 打字時跟著游標：mode 是 "caret" 時大字顯示游標那一行、標出游標，視窗避開那一行（不是避開滑鼠）
 		self._mode = "mouse"
@@ -199,7 +228,7 @@ class Controller(wx.Frame):
 		self._candText = None
 		coreFrame.setHost(self)
 		self.frame = coreFrame.BigTextFrame(self, APP_NAME)
-		self.highlight = highlight.Highlight(self._highlightOptions)
+		self.highlight = highlight.Highlight(self._highlightOptions, self._frameHwnd)
 		self.magnifier = magnifier.Magnifier(self._overlayHwnds)
 		self._magHidFrame = False  # 組字放大時把大字視窗收起來了，放大結束要再顯示
 		# 沒有組字小視窗的程式：開始組字時的 (視窗, 游標那一行, 系統游標 x, y)、系統游標上次移動、上次讀到游標那一行的時間
@@ -210,6 +239,9 @@ class Controller(wx.Frame):
 		self.voice = voice.Voice(self.settings["voice"], self.settings["rate"])
 		self._dialog = None
 		self.grabber = grab.Grabber(lambda res: wx.CallAfter(self._result, res))
+		self._hotkeyIds = {}
+		self.hotkeyFailed = []  # 註冊不了的按鍵（別的程式已經在用）：設定視窗會列出來
+		self.Bind(wx.EVT_HOTKEY, self._onHotkey)
 		self._registerHotkeys()
 		self.tray = Tray(self)
 		# 自動更新：開啟後 15 秒查一次（一天最多一次），有新版就在通知區跳提示
@@ -229,11 +261,18 @@ class Controller(wx.Frame):
 		self.highlightTimer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._onHighlightTimer, self.highlightTimer)
 		self.highlightTimer.Start(300)
+		# NVDA 的大字顯示附加元件也在執行：問一次要不要關掉這個程式（不管誰先開；兩個大字視窗會打架）
+		self._addonAsked = False
+		self.addonTimer = wx.Timer(self)
+		self.Bind(wx.EVT_TIMER, self._onAddonTimer, self.addonTimer)
+		self.addonTimer.Start(5000)
+		wx.CallLater(1500, self._onAddonTimer, None)
 		if self.settings["zhuyin"]:
 			zhuyin.preload()
 		autostart.sync()
 		self.grabber.caret()  # 記下現在游標在哪，之後變了才跟過去
-		self._show(_("大字顯示已開啟。滑鼠指到字就會用大字顯示；Ctrl+Alt+PageDown 下一行，Ctrl+Alt+S 從這裡念下去，Ctrl+Alt+Z 開關。"))
+		k = lambda name: hotkeys.describe(self.settings, name)  # noqa: E731
+		self._show(f"大字顯示已開啟。滑鼠指到字就會用大字顯示；{k('next')} 下一行，{k('speak')} 從這裡念下去，{k('toggle')} 開關。")
 
 	# ---- core.frame 要的 ----
 	def conf(self):
@@ -242,7 +281,7 @@ class Controller(wx.Frame):
 	def currentView(self):
 		if not self.history:
 			return "", "", "", None
-		mode = "整段" if self.settings["paragraph"] else ""
+		mode = "　".join(s for s in ("已鎖定" if self.locked else "", "整段" if self.settings["paragraph"] else "") if s)
 		if self.browseIndex is None:
 			caret = self._caretOff if self._mode == "caret" else None
 			return self.history[-1], mode, "", caret
@@ -278,7 +317,10 @@ class Controller(wx.Frame):
 			colour = wx.Colour(*parseColour(c["highlightColor"], (255, 255, 0)))
 		else:
 			colour = coreFrame.colors()[1]
-		return colour, c["highlightWidth"], c["highlightFill"]
+		return colour, c["highlightWidth"], c["highlightFill"], c["dimOutside"]
+
+	def _frameHwnd(self):
+		return self.frame.GetHandle() if self.frame.IsShown() else None
 
 	# ---- 顯示 ----
 	def _refresh(self):
@@ -290,7 +332,7 @@ class Controller(wx.Frame):
 
 	def _overlayHwnds(self):
 		"""組字放大時不要拍進去的視窗：大字視窗、外框。"""
-		return [self.frame.GetHandle(), self.highlight.border.GetHandle(), self.highlight.fill.GetHandle()]
+		return [self.frame.GetHandle()] + self.highlight.hwnds()
 
 	def _checkComposition(self):
 		"""前景程式在組字、而且看得到組字小視窗（記事本、LINE 這類讀不到字的）：把那一塊放大顯示。"""
@@ -415,6 +457,8 @@ class Controller(wx.Frame):
 			if r and r.Contains(wx.Point(*pos)):
 				self.frame.update()  # 滑鼠移進大字視窗：換到另一半，不擋住滑鼠指的地方
 			return
+		if self.locked:
+			return  # 鎖住：滑鼠指到哪都不換、不收起來
 		if self._hideAt is not None and now >= self._hideAt:
 			self._hideAt = None
 			if not self.voice.speaking():
@@ -430,6 +474,8 @@ class Controller(wx.Frame):
 		getattr(self, "_result_" + res.kind)(res)
 
 	def _result_grab(self, res):
+		if self.locked:
+			return  # 鎖住前送出去、鎖住後才回來的
 		if res.text is grab.KEEP:
 			return  # 行和行之間、字的旁邊：大字維持原本的
 		text = self._clean(res.text)
@@ -506,6 +552,8 @@ class Controller(wx.Frame):
 		self._caretKey = res.key
 		if not changed or not self.settings["followCaret"] or time.monotonic() - self._inputAt > CARET_WINDOW:
 			return
+		if self.locked:
+			return  # 鎖住：在別的視窗打字，大字照樣顯示鎖住的那一則
 		if res.caret is None:
 			text, off = self._clean(res.text), None  # 按鈕、清單項目這類：只有名稱，沒有游標
 			if not text:
@@ -535,17 +583,21 @@ class Controller(wx.Frame):
 			return
 		self._endMagnify()  # 候選字出來了：換顯示候選字
 		viewing = self.history and self.browseIndex is None
-		if self._candSaved is None or not (viewing and self.history[-1] == self._candText):
+		if self.locked:
+			if self._candSaved is None or not (viewing and self.history[-1] == self._candText):
+				# 收起來時換回鎖住的那一則（第 4 個是鎖住時的顯示方式）
+				self._candSaved = ("", None, [], (self.history[-1] if viewing else None, self._mode, self._caretOff))
+		elif self._candSaved is None or not (viewing and self.history[-1] == self._candText):
 			if self._mode == "caret" and viewing:
 				self._candSaved = (self.history[-1], self._caretOff, list(self._caretRects))
 			else:
 				self._candSaved = ("", None, [])
-		if res.line is not None:
+		if res.line is not None and not self.locked:
 			# 剛讀到的游標那一行（含組字中的字）比之前記下的新
 			body, caretAt = self._cleanCaret(res.line.text, res.line.caret)
 			self._candSaved = (body, caretAt, list(res.line.rects))
 			self.grabber.cur = res.line.cur
-		first, off, rects = self._candSaved
+		first, off, rects = self._candSaved[:3]
 		labels = [f"{i + 1}{s}" for i, s in enumerate(res.labels)]
 		if first.strip() or off is not None:
 			head = first + "\n"
@@ -570,7 +622,7 @@ class Controller(wx.Frame):
 		else:
 			self._show(text, force=True)
 		self._candText = text
-		if res.line is not None:
+		if res.line is not None and not self.locked:
 			self._showHighlight(rects)
 
 	def _result_candEnd(self, res):
@@ -581,6 +633,17 @@ class Controller(wx.Frame):
 			return
 		if self.history[-1] != candText:
 			return  # 已經換顯示別的了
+		if len(saved) > 3:
+			# 鎖住時叫出的候選字：換回鎖住的那一則
+			lockedText, mode, caretOff = saved[3]
+			if lockedText:
+				self.history[-1] = lockedText
+				self._mode, self._caretOff, self._caretRects = mode, caretOff, []
+				self._refresh()
+			else:
+				self.history.pop()
+				self._hideFrame()
+			return
 		first, off, rects = saved
 		self._caretOff, self._caretRects = off, rects
 		if first:
@@ -610,17 +673,30 @@ class Controller(wx.Frame):
 
 	# ---- 快速鍵 ----
 	def _registerHotkeys(self):
-		self._hotkeyIds = {}
+		"""照設定註冊快速鍵（先拿掉舊的）。設定改了、設定檔被改了都重來一次。"""
+		self.unregisterHotkeys()
 		failed = []
-		for i, (name, vk, label) in enumerate(HOTKEYS):
-			hid = 0xB000 + i
-			if self.RegisterHotKey(hid, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, vk):
-				self._hotkeyIds[hid] = name
-			else:
-				failed.append(label)
-		self.Bind(wx.EVT_HOTKEY, self._onHotkey)
+		hid = 0xB000
+		for name, keys in hotkeys.allKeys(self.settings).items():
+			for key in keys:
+				p = hotkeys.parse(key)
+				if p is None or not hotkeys.usable(p[0]):
+					failed.append((name, key))
+					continue
+				if self.RegisterHotKey(hid, p[0] | hotkeys.MOD_NOREPEAT, p[1]):
+					self._hotkeyIds[hid] = name
+				else:
+					failed.append((name, key))
+				hid += 1
+		self.hotkeyFailed = failed
 		if failed:
-			log.warning("hotkeys already in use: %s", failed)
+			log.warning("hotkeys not registered: %s", failed)
+
+	def unregisterHotkeys(self):
+		"""設定視窗錄新按鍵時先放掉，不然按下去會直接執行。"""
+		for hid in self._hotkeyIds:
+			self.UnregisterHotKey(hid)
+		self._hotkeyIds = {}
 
 	def _onHotkey(self, evt):
 		name = self._hotkeyIds.get(evt.GetId())
@@ -628,7 +704,33 @@ class Controller(wx.Frame):
 		if fn:
 			fn()
 
+	def cmd_lock(self):
+		"""鎖住／解除：鎖住時大字停在這一則，滑鼠移開、在別的視窗打字都不換。"""
+		if self.locked:
+			self.locked = False
+			self._probed = None  # 解除後照滑鼠現在的位置重抓
+			self._refresh()
+			return
+		if not self.active or not self.history or not self.frame.IsShown():
+			wx.Bell()  # 沒有大字可以鎖
+			return
+		self.locked = True
+		self._hideAt = None
+		self._refresh()
+
+	def cmd_zhuyin(self):
+		"""國字旁邊標注音：開／關（存進設定）。"""
+		c = self.settings
+		c["zhuyin"] = not c["zhuyin"]
+		saveSettings(c)
+		self._settingsMtime = self._mtime()
+		if c["zhuyin"]:
+			zhuyin.preload()
+		self.pageIndex = 0
+		self._refresh()
+
 	def cmd_toggle(self):
+		self.locked = False
 		self.active = not self.active
 		if self.active:
 			self._probed = None
@@ -785,6 +887,7 @@ class Controller(wx.Frame):
 			self._settingsMtime = m
 			self.settings = loadSettings()
 			self.voice.configure(self.settings["voice"], self.settings["rate"])
+			self._registerHotkeys()
 			if self.settings["zhuyin"]:
 				zhuyin.preload()
 			self._refresh()
@@ -800,9 +903,13 @@ class Controller(wx.Frame):
 			dlg.Raise()
 			ok = dlg.ShowModal() == wx.ID_OK
 			applied = dlg.applied
+			reopen = dlg.reopen
 		finally:
 			self._dialog = None
 			dlg.Destroy()
+		if reopen:
+			wx.CallAfter(self.cmd_settings)
+			return
 		if not ok:
 			if not applied:
 				self.settings = old  # 按過「套用」的已經存了，取消不還原
@@ -814,6 +921,7 @@ class Controller(wx.Frame):
 		saveSettings(c)
 		self._settingsMtime = self._mtime()
 		self.voice.configure(c["voice"], c["rate"])
+		self._registerHotkeys()
 		if c["zhuyin"]:
 			zhuyin.preload()
 		self._probed = None  # 抓一行／一段可能改了：同一個位置重抓
@@ -825,16 +933,140 @@ class Controller(wx.Frame):
 		else:
 			self.highlight.hide()
 
-	def openSettingsFile(self):
-		if not os.path.exists(SETTINGS_FILE):
-			saveSettings(self.settings)
-			self._settingsMtime = self._mtime()
-		subprocess.Popen(["notepad.exe", SETTINGS_FILE])
+	# ---- NVDA 的大字顯示附加元件也在執行 ----
+	def _onAddonTimer(self, evt):
+		if self._addonAsked or not self.settings["askAboutAddon"] or self._dialog or self._download:
+			return
+		if not addonRunning():
+			return
+		self._addonAsked = True  # 按「不要」：這次開著的期間不再問
+		self.addonTimer.Stop()
+		log.info("NVDA Large Print add-on is running")
+		self._dialog = dlg = settingsdlg.AddonFoundDialog(autostart.enabled())
+		try:
+			dlg.Raise()
+			close = dlg.ShowModal() == wx.ID_OK
+			noAutostart = dlg.noAutostart.GetValue() if dlg.noAutostart else False
+		finally:
+			self._dialog = None
+			dlg.Destroy()
+		if close:
+			if noAutostart:
+				autostart.setEnabled(False)
+			wx.CallAfter(self.quit)
+
+	# ---- 多組設定、匯出匯入 ----
+	def currentProfile(self):
+		"""現在的設定跟哪一組一樣（換過以後又改了就不算）；都不一樣回傳 None。"""
+		now = snapshot(self.settings)
+		for name, snap in self.settings["profiles"].items():
+			if snapshot(fromSnapshot(snap, self.settings)) == now:
+				return name
+		return None
+
+	def useProfile(self, name, fromDialog=False):
+		if self._dialog and not fromDialog:
+			self._dialog.Raise()
+			return
+		snap = self.settings["profiles"].get(name)
+		if snap is None:
+			return
+		self.settings = fromSnapshot(snap, self.settings)
+		self._applySettings()
+		self._show(f"換成「{name}」這一組設定")
+
+	def cmd_profile(self):
+		"""換下一組設定（快速鍵預設沒有，可以在設定裡加）。"""
+		names = list(self.settings["profiles"])
+		if not names:
+			self._show("還沒有存好的設定。在設定的「多組設定」按「把現在的設定存成一組」。")
+			return
+		cur = self.currentProfile()
+		i = names.index(cur) + 1 if cur in names else 0
+		self.useProfile(names[i % len(names)])
+
+	def saveProfile(self, name):
+		profiles = dict(self.settings["profiles"])
+		profiles[name] = snapshot(self.settings)
+		self.settings["profiles"] = profiles
+		saveSettings(self.settings)
+		self._settingsMtime = self._mtime()
+
+	def deleteProfile(self, name):
+		profiles = dict(self.settings["profiles"])
+		profiles.pop(name, None)
+		self.settings["profiles"] = profiles
+		saveSettings(self.settings)
+		self._settingsMtime = self._mtime()
+
+	def exportSettings(self, path):
+		"""現在的設定＋所有存好的組，存成一個檔（給另一台電腦匯入）。"""
+		data = {
+			"format": EXPORT_FORMAT, "version": VERSION,
+			"settings": snapshot(self.settings), "profiles": self.settings["profiles"],
+		}
+		with open(path, "w", encoding="utf-8") as f:
+			json.dump(data, f, ensure_ascii=False, indent="\t")
+
+	@staticmethod
+	def readExport(path):
+		"""讀匯出的檔；不是大字顯示的設定檔就丟 ValueError。"""
+		with open(path, encoding="utf-8-sig") as f:
+			data = json.load(f)
+		if not isinstance(data, dict) or data.get("format") != EXPORT_FORMAT:
+			raise ValueError("這不是大字顯示匯出的設定檔")
+		profiles = data.get("profiles")
+		if not isinstance(profiles, dict):
+			profiles = {}
+		profiles = {str(n): snap for n, snap in profiles.items() if isinstance(snap, dict)}
+		settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+		return settings, profiles
+
+	def importSettings(self, settings, profiles):
+		"""匯入：現在的設定換成檔案裡的，同名的組換成檔案裡的，其他組留著。"""
+		c = fromSnapshot(settings, self.settings)
+		merged = dict(self.settings["profiles"])
+		merged.update(profiles)
+		c["profiles"] = merged
+		self.settings = c
+		self._applySettings()
 
 	# ---- 自動更新 ----
 	def _autoCheckUpdate(self):
 		if self.settings["checkUpdates"] and updater.due(self.updateState):
 			updater.checkAsync(VERSION, lambda info, err: wx.CallAfter(self._onUpdateChecked, info, err, False))
+
+	def cmd_about(self):
+		"""通知區選單「關於」：版本、說明與回報問題的網址、記錄檔位置（回報問題時老師要知道是哪一版）。"""
+		home = f"https://github.com/{updater.REPO}"
+		dlg = wx.MessageDialog(None,
+			f"{APP_NAME} {VERSION}\n\n"
+			f"說明與下載：{home}\n"
+			f"回報問題：{home}/issues\n"
+			f"記錄檔：{LOG_FILE}\n\n"
+			"回報問題時，可以按「診斷資訊」複製版本、Windows、螢幕、設定這些資料貼上。",
+			f"關於{APP_NAME}", wx.YES_NO | wx.CANCEL | wx.CANCEL_DEFAULT | wx.ICON_INFORMATION | wx.STAY_ON_TOP)
+		dlg.SetYesNoCancelLabels("開啟說明網頁(&W)", "診斷資訊(&D)…", "關閉")
+		ans = dlg.ShowModal()
+		dlg.Destroy()
+		if ans == wx.ID_YES:
+			webbrowser.open(home)
+		elif ans == wx.ID_NO:
+			self.cmd_diagnostics()
+
+	def cmd_diagnostics(self):
+		"""回報問題用的診斷資訊：先給老師看過內容，再複製。"""
+		if self._dialog:
+			self._dialog.Raise()
+			return
+		self._dialog = dlg = diagnostics.DiagnosticsDialog(
+			diagnostics.collect(self, APP_NAME, LOG_FILE, snapshot(self.settings)), LOG_FILE)
+		try:
+			dlg.Raise()
+			dlg.ShowModal()
+		finally:
+			self._dialog = None
+			dlg.Destroy()
 
 	def cmd_checkUpdate(self):
 		"""通知區選單「檢查更新」：馬上查，查完一定告訴使用者結果。"""
@@ -913,10 +1145,10 @@ class Controller(wx.Frame):
 		self.speakTimer.Stop()
 		self.settingsTimer.Stop()
 		self.highlightTimer.Stop()
+		self.addonTimer.Stop()
 		self.voice.stop()
 		self.grabber.stop()
-		for hid in self._hotkeyIds:
-			self.UnregisterHotKey(hid)
+		self.unregisterHotkeys()
 		self.tray.RemoveIcon()
 		self.tray.Destroy()
 		self.frame.Destroy()
@@ -958,29 +1190,58 @@ class Tray(wx.adv.TaskBarIcon):
 
 	def CreatePopupMenu(self):
 		m = wx.Menu()
+		c = self.ctl.settings
+
+		def k(name):
+			key = hotkeys.menuKey(c, name)
+			if not key:
+				return ""
+			# wx 看不懂的寫法（NumPad5）放在 \t 後面會跳警告：改寫在括號裡
+			return "\t" + key if wx.AcceleratorEntry().FromString(key) else f"（{key}）"
 		items = [
-			("關閉大字顯示\tCtrl+Alt+Z" if self.ctl.active else "開啟大字顯示\tCtrl+Alt+Z", self.ctl.cmd_toggle),
-			("從這裡念下去／停止\tCtrl+Alt+S", self.ctl.cmd_speak),
-			("下一行\tCtrl+Alt+PageDown", self.ctl.cmd_next),
-			("上一行\tCtrl+Alt+PageUp", self.ctl.cmd_previous),
-			("改成抓一行\tCtrl+Alt+P" if self.ctl.settings["paragraph"] else "改成抓整段\tCtrl+Alt+P", self.ctl.cmd_unit),
-			("字放大\tCtrl+Alt+=", self.ctl.cmd_bigger),
-			("字縮小\tCtrl+Alt+-", self.ctl.cmd_smaller),
+			(("關閉大字顯示" if self.ctl.active else "開啟大字顯示") + k("toggle"), self.ctl.cmd_toggle),
+			(("解除鎖定" if self.ctl.locked else "鎖住大字") + k("lock"), self.ctl.cmd_lock),
+			("從這裡念下去／停止" + k("speak"), self.ctl.cmd_speak),
+			("下一行" + k("next"), self.ctl.cmd_next),
+			("上一行" + k("previous"), self.ctl.cmd_previous),
+			(("改成抓一行" if c["paragraph"] else "改成抓整段") + k("unit"), self.ctl.cmd_unit),
+			("字放大" + k("bigger"), self.ctl.cmd_bigger),
+			("字縮小" + k("smaller"), self.ctl.cmd_smaller),
+			(("關掉注音" if c["zhuyin"] else "國字旁邊標注音") + k("zhuyin"), self.ctl.cmd_zhuyin),
 			None,
-			("設定…\tCtrl+Alt+O", self.ctl.cmd_settings),
-			("設定檔（進階，用記事本開）", self.ctl.openSettingsFile),
+			("設定…" + k("settings"), self.ctl.cmd_settings),
+			"profiles",
 			(f"更新到 {self.ctl.newVersion['version']}…" if self.ctl.newVersion else "檢查更新…", self.ctl.cmd_checkUpdate),
+			(f"關於{APP_NAME} {VERSION}…", self.ctl.cmd_about),
+			("診斷資訊（回報問題用）…", self.ctl.cmd_diagnostics),
 			None,
-			("結束\tCtrl+Alt+Q", self.ctl.cmd_quit),
+			("結束" + k("quit"), self.ctl.cmd_quit),
 		]
 		for it in items:
 			if it is None:
 				m.AppendSeparator()
 				continue
+			if it == "profiles":
+				m.AppendSubMenu(self._profileMenu(), "換一組設定" + k("profile"))
+				continue
 			label, fn = it
 			mi = m.Append(wx.ID_ANY, label)
 			self.Bind(wx.EVT_MENU, lambda evt, f=fn: f(), mi)
 		return m
+
+	def _profileMenu(self):
+		sub = wx.Menu()
+		names = list(self.ctl.settings["profiles"])
+		if not names:
+			mi = sub.Append(wx.ID_ANY, "（還沒有。在設定的「多組設定」存）")
+			mi.Enable(False)
+			return sub
+		cur = self.ctl.currentProfile()
+		for name in names:
+			mi = sub.AppendCheckItem(wx.ID_ANY, name.replace("&", "&&"))
+			mi.Check(name == cur)
+			self.Bind(wx.EVT_MENU, lambda evt, n=name: self.ctl.useProfile(n), mi)
+		return sub
 
 
 def main():

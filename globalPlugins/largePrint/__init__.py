@@ -9,6 +9,7 @@
 # 大字開著時，翻頁、字大小的按鍵不停語音（包住 KeyboardInputGesture.speechEffectWhenExecuted）。
 
 import collections
+import ctypes
 import json
 import os
 import re
@@ -41,6 +42,10 @@ from .core import zhuyin
 from .core.frame import DEFAULT_FACE, BigTextFrame, displayGeometry
 from .core.settingsui import DisplaySettings
 from .core.text import PAGE_CUT_RE, locateCaret
+
+# 附加元件在執行的記號：大字顯示獨立版（app）看到它，會問要不要把自己關掉（不要兩個大字視窗）。
+# 名稱要跟 app/largeprint_app.py 的 ADDON_MUTEX 一樣
+ADDON_MUTEX = r"Local\LargePrintNVDAAddon"
 
 addonHandler.initTranslation()
 
@@ -438,6 +443,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"kb:NVDA+shift+-": "fontSmaller",
 		"kb:NVDA+shift+pageUp": "previous",
 		"kb:NVDA+shift+pageDown": "next",
+		# 筆電的 PageUp／PageDown 要按 Fn：多一組 [ ]（NVDA+Shift+[ ] 是 NVDA 筆電配置的物件瀏覽，不能用）
+		"kb:NVDA+alt+[": "previous",
+		"kb:NVDA+alt+]": "next",
 	}
 
 	def __init__(self):
@@ -447,11 +455,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# 大字視窗（core）從這裡拿設定、焦點位置、翻譯，記錄寫進 nvda.log
 		coreFrame.setHost(self)
 		coreFrame.log = log
+		try:
+			ctypes.windll.kernel32.CreateMutexW.restype = ctypes.c_void_p
+			self._mutex = ctypes.windll.kernel32.CreateMutexW(None, False, ADDON_MUTEX)
+		except Exception:
+			self._mutex = None
 		self.history = collections.deque(maxlen=200)
 		self.browseIndex = None  # None＝跟著最新的句子
 		self.pageIndex = 0  # -1＝最後一頁
 		self.frame = None
 		self.shown = False
+		self.locked = False  # NVDA+Shift+L：大字停在這一則，之後念的、打的字都不換
 		self._suppress = 0
 		self._magWasOn = False
 		self._magWarned = False
@@ -576,6 +590,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def terminate(self):
 		global _plugin
+		if self._mutex:
+			ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._mutex))
+			self._mutex = None
 		pre_speech.unregister(self.onPreSpeech)
 		# 大字開著時重新載入外掛或停用附加元件：把暫停的放大鏡開回來
 		self._resumeMagnifier()
@@ -739,6 +756,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _addText(self, text, info="", caret=None):
 		"""history 每一項是 (內容, 角色狀態位置資訊, 游標位置或 None)。"""
+		if self.locked:
+			return  # 鎖住：大字停在鎖住的那一則
 		if not text:
 			# 只有資訊（例如按空白鍵後的「未勾選」）：是在講目前這一項，更新最新一句的狀態列
 			if self.history:
@@ -834,6 +853,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			# 選好字回到文件：顯示送出後的那一行
 			self._scheduleCaretLine()
 
+	def event_UIA_elementSelected(self, obj, nextHandler):
+		# Windows 11 新版輸入法：候選字剛打開時沒有焦點事件，NVDA 用選取事件念第一個候選字
+		if not _isCandidate(obj):
+			nextHandler()
+			return
+		self._suppress += 1
+		try:
+			nextHandler()
+		finally:
+			self._suppress -= 1
+		try:
+			self._showCandidates(obj)
+		except Exception:
+			log.debugWarning("largePrint: 顯示候選字失敗", exc_info=True)
+
 	def event_foreground(self, obj, nextHandler):
 		# 選字框出現時 NVDA 會念輸入法視窗的名稱（「Windows 輸入體驗」），不收
 		if _isCandidate(obj):
@@ -846,6 +880,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		nextHandler()
 
 	def _showCandidates(self, obj):
+		if self.locked:
+			return
 		mode = conf()["candidateDisplay"]
 		info = ""
 		sel = None
@@ -998,6 +1034,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _showCaretLine(self):
 		self._lineTimer = None
+		if self.locked:
+			self._pendingInfo = self._pendingFallback = ""
+			return
 		info, fallback = self._pendingInfo, self._pendingFallback
 		self._pendingInfo = self._pendingFallback = ""
 		obj = self._editFocus()
@@ -1072,11 +1111,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"""(內容, 句數, 角色狀態位置資訊, 游標位置)"""
 		if not self.history:
 			return "", "", "", None
+		locked = _("Locked") if self.locked else ""
 		if self.browseIndex is None:
 			text, info, caret = self.history[-1]
-			return text, "", info, caret
+			return text, locked, info, caret
 		text, info, caret = self.history[self.browseIndex]
-		return text, _("item {index}/{count}").format(index=self.browseIndex + 1, count=len(self.history)), info, caret
+		label = _("item {index}/{count}").format(index=self.browseIndex + 1, count=len(self.history))
+		return text, "\u3000".join(s for s in (locked, label) if s), info, caret
 
 	def _refresh(self):
 		if self.frame and self.shown:
@@ -1165,6 +1206,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _hide(self):
 		self.shown = False
+		self.locked = False
 		if self.frame:
 			self.frame.Hide()
 		for g in self._shownGestures:
@@ -1183,6 +1225,36 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		else:
 			self._show()
 			self._message(_("Large Print on"))
+
+	@script(
+		# Translators: input gesture description
+		description=_("Large Print: lock the large print on what it shows now, or unlock it"),
+		gesture="kb:NVDA+shift+l")
+	def script_lock(self, gesture):
+		if self.locked:
+			self.locked = False
+			self._refresh()
+			self._message(_("Unlocked"))
+			return
+		if not self.shown or not self.history:
+			tones.beep(220, 60)
+			return
+		self.locked = True
+		self._refresh()
+		self._message(_("Locked"))
+
+	@script(
+		# Translators: input gesture description
+		description=_("Large Print: show or hide Zhuyin beside Chinese characters"),
+		gesture="kb:NVDA+shift+k")
+	def script_zhuyin(self, gesture):
+		c = conf()
+		c["zhuyin"] = not c["zhuyin"]
+		if c["zhuyin"]:
+			zhuyin.preload()
+		self.pageIndex = 0
+		self._refresh()
+		self._message(_("Zhuyin on") if c["zhuyin"] else _("Zhuyin off"))
 
 	@script(description=_("Checks for Large Print updates"))
 	def script_checkUpdate(self, gesture):
@@ -1211,6 +1283,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self.pageIndex -= 1
 			self._turned()
 			return
+		if self.locked:
+			tones.beep(220, 60)  # 鎖住：不換到前一則
+			return
 		cur = len(self.history) - 1 if self.browseIndex is None else self.browseIndex
 		if cur == 0:
 			tones.beep(220, 60)
@@ -1227,6 +1302,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self.pageIndex < pageCount - 1:
 			self.pageIndex += 1
 			self._turned()
+			return
+		if self.locked:
+			tones.beep(220, 60)  # 鎖住：不換到下一則
 			return
 		if self.browseIndex is None:
 			# 已經是最新一句：語音跟著大字時，讓 NVDA 往下讀文件的下一行

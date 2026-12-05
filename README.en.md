@@ -24,6 +24,19 @@ When a magnifier zooms in a lot, text gets blurry because it is enlarging charac
 
 ![Reading a GitHub page with NVDA: the sentence being spoken is shown in large yellow-on-black text across the middle of the screen, semi-transparent, with the original web page visible behind it.](pic/read.jpg)
 
+## Add-on or standalone app?
+
+Large Print comes in two forms: this NVDA add-on, and the [standalone app (LargePrint)](https://github.com/hurthuang/LargePrint) for people who do not use NVDA.
+
+| | Add-on (this one) | Standalone app |
+|---|---|---|
+| Shows | What NVDA speaks | The line under the mouse, or the line with the caret while typing |
+| For | Students who use NVDA and want large print with speech | Mouse users with low vision who do not use NVDA |
+| Sound | NVDA speaks | Silent by default; speaks only on a hotkey |
+| Only in this one | Follows say all, review earlier sentences, heading and table position information | Outline on the original text, reading ruler, composition magnifier |
+
+If you use NVDA, the add-on is enough: with NVDA's mouse tracking on (NVDA+M), text under the mouse is shown in large print too. Do not run both at once, or you get two large print windows; when the standalone app finds the add-on running, it offers to close itself.
+
 ## Requirements
 
 * NVDA 2026.1 or later; tested with 2026.3.
@@ -34,11 +47,14 @@ When a magnifier zooms in a lot, text gets blurry because it is enlarging charac
 These can be changed in NVDA's **Input gestures** dialog (category: `Large Print`).
 
 * `NVDA + Shift + Z`: show or hide Large Print
+* `NVDA + Shift + L`: lock Large Print on what it shows now, so later speech and typing do not replace it (for example, to keep a question in view while answering in another window); press again to unlock. While locked, the status line says so and PageUp/PageDown only turn pages within the locked item
+* `NVDA + Shift + K`: show or hide Zhuyin beside Chinese characters (same as the setting)
 
 The following keys work only while Large Print is shown. When it is hidden, they keep their usual NVDA functions (such as the magnifier's).
 
 * `NVDA + Shift + Page Down`: next (next page; on the last page, the next sentence)
 * `NVDA + Shift + Page Up`: previous (previous page; on the first page, the previous sentence)
+* `NVDA + Alt + ]` and `NVDA + Alt + [`: same as Page Down and Page Up (easier on laptops, where Page Up/Page Down need Fn)
 * `NVDA + Shift + =`: bigger text
 * `NVDA + Shift + -`: smaller text
 

@@ -200,3 +200,21 @@ msgstr "自選底色(&N)：{colour}"
 
 msgid "The custom text and background colors have low contrast ({ratio}:1; at least 3:1 is recommended), so the large print may be hard to read. Save them anyway?"
 msgstr "自選的字色和底色對比太低（{ratio}:1，建議至少 3:1），大字可能不容易看清楚。還是要儲存嗎？"
+
+msgid "Locked"
+msgstr "已鎖定"
+
+msgid "Unlocked"
+msgstr "解除鎖定"
+
+msgid "Large Print: lock the large print on what it shows now, or unlock it"
+msgstr "大字顯示：鎖住現在的大字（之後念的、打的字都不換），或解除鎖定"
+
+msgid "Large Print: show or hide Zhuyin beside Chinese characters"
+msgstr "大字顯示：國字旁邊標注音開／關"
+
+msgid "Zhuyin on"
+msgstr "注音開"
+
+msgid "Zhuyin off"
+msgstr "注音關"
