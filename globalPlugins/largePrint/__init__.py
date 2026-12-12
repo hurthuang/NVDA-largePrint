@@ -1032,6 +1032,90 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if time.time() - self._focusAt > 0.5 and self._editLineMode():
 			self._scheduleCaretLine()
 
+	@staticmethod
+	def _mathAsSpoken(line, text, offset):
+		"""那一行有算式（Word 的方程式等）時，算式換成 NVDA 語音念的念法（2 分之 1），跟語音一致。
+		Word（UIA）那一行的文字裡，算式是 Word 自己的念法（1 2 分之），欄位裡算式是空的，
+		所以照欄位重組：算式以外的字照欄位，算式放 NVDA 的念法。
+		游標在第一個算式前照原位，在最後一個算式後照它後面還有幾個字對回去，其他（落在算式裡）放在算式念法的後面。沒有算式照原樣傳回。"""
+		import textInfos
+		import controlTypes
+
+		def isMath(f):
+			return (
+				isinstance(f, textInfos.FieldCommand)
+				and f.command == "controlStart"
+				and f.field.get("role") == controlTypes.Role.MATH
+			)
+
+		fields = line.getTextWithFields()
+		if not any(isMath(f) for f in fields):
+			return text, offset
+		import mathPres
+
+		init = getattr(mathPres, "ensureInit", None)
+		if init:
+			init()
+		provider = getattr(mathPres, "speechProvider", None)
+		if not provider:
+			return text, offset
+		out = []  # (字, 是不是算式)
+		depth = 0  # 在算式裡第幾層（算式裡的字略過）
+		for f in fields:
+			if isinstance(f, str):
+				if not depth and f:
+					if out and out[-1][1] and not f[0].isspace():
+						out[-1] = (out[-1][0] + " ", True)  # 算式念法跟後面的字隔一格
+					out.append((f, False))
+				continue
+			if isMath(f):
+				if depth == 0:
+					spoken = ""
+					try:
+						seq = provider.getSpeechForMathMl(line.getMathMl(f.field))
+						spoken = " ".join(s.strip() for s in seq if isinstance(s, str) and s.strip())
+					except Exception:
+						log.debugWarning("largePrint: 讀算式念法失敗", exc_info=True)
+					if not spoken:
+						return text, offset
+					if out and out[-1][0] and not out[-1][0][-1].isspace():
+						out.append((" ", False))
+					out.append((spoken, True))
+				depth += 1
+			elif isinstance(f, textInfos.FieldCommand) and f.command == "controlEnd" and depth:
+				depth -= 1
+		# 去掉行尾換行，算出每塊在新字串的位置
+		while out and not out[-1][1] and out[-1][0].endswith(("\r", "\n")):
+			s = out[-1][0].rstrip("\r\n")
+			out[-1] = (s, False)
+			if s:
+				break
+			out.pop()
+		newText = "".join(s for s, _m in out)
+		# 游標：照後面剩幾個字（算式以外的字跟原文一樣）對回去
+		after = len(text) - offset
+		tail = 0  # 最後一個算式後面有幾個字
+		mathEnd = len(newText)
+		pos = len(newText)
+		for s, m in reversed(out):
+			if m:
+				mathEnd = pos
+				break
+			tail += len(s)
+			pos -= len(s)
+		head = 0  # 第一個算式前面有幾個字
+		for s, m in out:
+			if m:
+				break
+			head += len(s)
+		if offset < head or (offset == head and after > tail):
+			newOffset = offset
+		elif after <= tail:
+			newOffset = len(newText) - after
+		else:
+			newOffset = mathEnd
+		return newText.rstrip(), max(0, min(newOffset, len(newText.rstrip())))
+
 	def _showCaretLine(self):
 		self._lineTimer = None
 		if self.locked:
@@ -1055,6 +1139,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			before = line.copy()
 			before.setEndPoint(caret, "endToStart")
 			offset = len(before.text)
+			try:
+				text, offset = self._mathAsSpoken(line, text, offset)
+			except Exception:
+				log.debugWarning("largePrint: 算式換成念法失敗", exc_info=True)
 		except Exception:
 			log.debugWarning("largePrint: 讀游標那一行失敗", exc_info=True)
 			if fallback:
