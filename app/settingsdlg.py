@@ -246,7 +246,18 @@ class SettingsDialog(wx.Dialog):
 		panel.SetupScrolling(scroll_x=False)
 		outer = wx.BoxSizer(wx.VERTICAL)
 		outer.Add(panel, 1, wx.EXPAND | wx.ALL, 4)
-		outer.Add(self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL | wx.APPLY), 0, wx.EXPAND | wx.ALL, 8)
+		# 按鈕自己寫中文（wx 的標準按鈕是英文 OK、Cancel、Apply）。快速鍵字母上面都用掉了：
+		# 還原用 O；套用不加（Enter＝確定、Esc＝取消，套用用 Tab 到）
+		row = wx.BoxSizer(wx.HORIZONTAL)
+		reset = wx.Button(self, label="全部還原成預設值(&O)…")
+		reset.Bind(wx.EVT_BUTTON, self._onResetAll)
+		row.Add(reset, 0, wx.ALIGN_CENTER_VERTICAL)
+		row.AddStretchSpacer()
+		okBtn = wx.Button(self, wx.ID_OK, "確定")
+		okBtn.SetDefault()
+		for b in (okBtn, wx.Button(self, wx.ID_CANCEL, "取消"), wx.Button(self, wx.ID_APPLY, "套用")):
+			row.Add(b, 0, wx.LEFT, 8)
+		outer.Add(row, 0, wx.EXPAND | wx.ALL, 8)
 		self.SetSizer(outer)
 		# 高度不超過螢幕的八成，放不下就捲動
 		best = sizer.CalcMin()
@@ -449,6 +460,18 @@ class SettingsDialog(wx.Dialog):
 		if not self._ask(msg + "\n\n要匯入嗎？", wx.ICON_WARNING):
 			return
 		self.ctl.importSettings(settings, profiles)
+		self._close(reopen=True)
+
+	def _onResetAll(self, evt):
+		"""設定調亂了：全部回到剛安裝時的樣子（存好的組、開機自動開啟、自動檢查更新不動）。"""
+		names = list(self.ctl.settings["profiles"])
+		keep = "開機自動開啟、自動檢查更新、偵測 NVDA 附加元件時要不要問"
+		if names:
+			keep += "，還有存好的 " + "、".join(names) + " 這幾組設定"
+		if not self._ask("所有設定（大字的大小、顏色、位置，抓字、外框、語音、快速鍵）都還原成剛安裝時的樣子？\n\n"
+				f"{keep}不會變。\n還原後馬上生效，這個視窗裡還沒套用的改變不會留下。", wx.ICON_WARNING):
+			return
+		self.ctl.resetSettings()
 		self._close(reopen=True)
 
 	def _close(self, reopen):

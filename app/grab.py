@@ -14,6 +14,8 @@ import time
 import comtypes
 import comtypes.client
 
+import ia2
+
 log = logging.getLogger("largePrint.app")
 
 user32 = ctypes.windll.user32
@@ -22,6 +24,12 @@ user32.SendMessageW.restype = ctypes.c_ssize_t
 user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
 user32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
 user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.WindowFromPoint.argtypes = [wt.POINT]
+user32.WindowFromPoint.restype = wt.HWND
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
+user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 
 UNIT_LINE = 3
 UNIT_PARAGRAPH = 4
@@ -39,6 +47,12 @@ EM_LINEINDEX, EM_GETLINE, EM_LINELENGTH, EM_LINESCROLL = 0xBB, 0xC4, 0xC1, 0xB6
 EM_POSFROMCHAR, EM_CHARFROMPOS = 0xD6, 0xD7
 EM_GETSEL, EM_LINEFROMCHAR = 0xB0, 0xC9
 EDIT_CLASSES = ("edit", "tedit", "thunderrt6textbox")
+LEGACY_PATTERN = 10018
+IS_LEGACY_AVAILABLE = 30090
+# 沒有 TextPattern 時試 IAccessible2 的元件：LibreOffice 的段落是 Custom，標題、表格裡的字可能是 Text，
+# 文件本身要往下找游標或滑鼠所在的段落
+IA2_TYPES = (50025, 50020, 50030)
+IA2_WINDOWS = ("soffice.bin",)
 
 # 沒有 TextPattern 時，這些控制項用名稱（按鈕、連結、選單、清單項目…）；
 # 視窗、窗格、群組、文件的名稱多半是標題，指到空白處會一直跳出來，不用
@@ -124,7 +138,11 @@ class Grabber:
 		self._cond = threading.Condition()
 		self._stop = False
 		self._pid = os.getpid()
-		self.cur = None  # ("uia", range, host, unit)、("edit", hwnd, 第幾行) 或 ("el", 元件, 字)（按鈕之類，不能往下一行）
+		# ("uia", range, host, unit)、("edit", hwnd, 第幾行)、("ia2", 段落元件, IAccessibleText, 開頭, 結尾)（LibreOffice）
+		# 或 ("el", 元件, 字)（按鈕之類，不能往下一行）
+		self.cur = None
+		self._ia2Docs = {}  # LibreOffice 視窗 → 文件元件
+		self._ia2Last = None  # 上次游標所在的段落
 		self._thread = threading.Thread(target=self._run, name="largePrint-grab", daemon=True)
 		self._thread.start()
 
@@ -323,6 +341,17 @@ class Grabber:
 			if processName(el.CurrentProcessId) in IME_HOSTS:
 				return res  # 候選字由 _onFocus 處理
 			ctype = el.CurrentControlType
+			if ctype in IA2_TYPES and not el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
+				got = self._ia2Caret(res, el, unit)  # LibreOffice
+				if got is not None:
+					return got
+			elif ctype == 50032 and processName(el.CurrentProcessId) in IA2_WINDOWS:
+				# LibreOffice 的焦點只報到整個視窗
+				doc = self._ia2Document(el)
+				got = self._ia2Caret(res, doc, unit) if doc is not None else None
+				if got is not None:
+					return got
+				self._ia2Docs.clear()  # 文件換了（關掉、另開）：下次重找
 			if ctype in (50003, 50020) and el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
 				# 有焦點、有 TextPattern 的文字（Windows Terminal 的 TermControl）、
 				# 可以打字的下拉式方塊（Google Keep 的記事內容是 combobox）：當輸入框，讀游標那一行
@@ -371,6 +400,229 @@ class Grabber:
 		res.cur = ("uia", line, self._document(el), unit)
 		return res
 
+	# ---- IAccessible2（LibreOffice）----
+	def _ia2Of(self, el):
+		"""el 的 IAccessibleText；沒有 IAccessible2 就 None。"""
+		try:
+			if not el.GetCurrentPropertyValue(IS_LEGACY_AVAILABLE):
+				return None
+			lp = el.GetCurrentPattern(LEGACY_PATTERN).QueryInterface(self.UIA.IUIAutomationLegacyIAccessiblePattern)
+			return ia2.textOf(lp.GetIAccessible())
+		except (comtypes.COMError, OSError, ValueError):
+			return None
+
+	def _ia2Children(self, el, limit=300):
+		"""文件底下的段落（LibreOffice 只放畫面上看得到的那些）。"""
+		out = []
+		try:
+			c = self.walker.GetFirstChildElement(el)
+			while c and len(out) < limit:
+				out.append(c)
+				c = self.walker.GetNextSiblingElement(c)
+		except comtypes.COMError:
+			pass
+		return out
+
+	def _ia2Sibling(self, el, step):
+		"""前後一個有文字的段落（表格、圖片這類跳過）：(元件, IAccessibleText)；沒有了是 (None, None)。"""
+		start = el
+		for _i in range(50):
+			el = self.walker.GetNextSiblingElement(el) if step > 0 else self.walker.GetPreviousSiblingElement(el)
+			if not el:
+				break
+			t = self._ia2Of(el)
+			if t is not None:
+				return el, t
+		# 捲動之後新出現的段落，從原本拿著的那一段問「下一個」問不到：照位置在文件現在的段落裡找
+		try:
+			top = start.CurrentBoundingRectangle.top
+			kids = self._ia2Children(self.walker.GetParentElement(start))
+		except comtypes.COMError:
+			return None, None
+		for c in (kids if step > 0 else reversed(kids)):
+			try:
+				ct = c.CurrentBoundingRectangle.top
+			except comtypes.COMError:
+				continue
+			if (ct > top) if step > 0 else (ct < top):
+				t = self._ia2Of(c)
+				if t is not None:
+					return c, t
+		return None, None
+
+	def _ia2Wheel(self, el, t, start, end, step):
+		"""捲一下（滑鼠滾輪，往下 step>0）。LibreOffice 沒有實作 IAccessible2 的捲動，捲動條改值畫面也不動，
+		只有滾輪有用；滾輪訊息要送到畫面上那一點看得到的視窗，所以挑這一行或文件中間、確定是這個程式的視窗。"""
+		try:
+			pid = el.CurrentProcessId
+			doc = self.walker.GetParentElement(el)
+			r = doc.CurrentBoundingRectangle if doc else None
+		except comtypes.COMError:
+			return False
+		if r is None or r.right <= r.left or r.bottom <= r.top:
+			return False
+		points = []
+		for rc in ia2.rects(t, start, end)[:1]:
+			# 只露出一半的那一行，中間可能已經在狀態列上：限制在文件裡
+			x, y = self._center(rc)
+			points.append((min(max(x, r.left + 4), r.right - 4), min(max(y, r.top + 4), r.bottom - 4)))
+		points.append(((r.left + r.right) // 2, (r.top + r.bottom) // 2))
+		for x, y in points:
+			hwnd = user32.GetAncestor(user32.WindowFromPoint(wt.POINT(x, y)), 2)  # GA_ROOT
+			if not hwnd:
+				continue
+			p = wt.DWORD()
+			user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+			if p.value != pid:
+				continue  # 被別的視窗（大字視窗）蓋住
+			delta = -120 if step > 0 else 120
+			user32.PostMessageW(hwnd, 0x020A, (delta & 0xFFFF) << 16, (y & 0xFFFF) << 16 | (x & 0xFFFF))  # WM_MOUSEWHEEL
+			time.sleep(0.2)
+			return True
+		return False
+
+	def _ia2Document(self, win):
+		"""LibreOffice 的焦點只報到整個視窗：往下找文件（記住，打字時一直要用）。"""
+		try:
+			rid = tuple(win.GetRuntimeId())
+		except comtypes.COMError:
+			return None
+		cached = self._ia2Docs.get(rid)
+		if cached is not None:
+			return cached
+		try:
+			doc = win.FindFirst(TREE_DESCENDANTS, self.uia.CreatePropertyCondition(30003, 50030))
+		except comtypes.COMError:
+			return None
+		if doc:
+			if len(self._ia2Docs) > 20:
+				self._ia2Docs.clear()
+			self._ia2Docs[rid] = doc
+		return doc or None
+
+	def _ia2Caret(self, res, el, unit):
+		"""游標那一行（IAccessible2）。el 是段落或整份文件；不是 IAccessible2 的回傳 None。"""
+		try:
+			t = self._ia2Of(el) if el.CurrentControlType != 50030 else None
+			off = t.caretOffset if t is not None else -1
+			if off < 0:
+				# 焦點在整份文件、或是段落說游標不在它這裡：找游標所在的段落（先看上次那一段）
+				found = None
+				parent = el if el.CurrentControlType == 50030 else self.walker.GetParentElement(el)
+				kids = self._ia2Children(parent)
+				last = self._ia2Last
+				if last is not None:
+					try:
+						if self.uia.CompareElements(self.walker.GetParentElement(last), parent):
+							kids.insert(0, last)
+					except comtypes.COMError:
+						pass
+				for c in kids:
+					tc = self._ia2Of(c)
+					if tc is not None and tc.caretOffset >= 0:
+						found = (c, tc)
+						break
+				if found is None:
+					return None
+				el, t = found
+				off = t.caretOffset
+				self._ia2Last = el
+			start, end, text = ia2.lineAt(t, off, unit == UNIT_PARAGRAPH)
+			rid = tuple(el.GetRuntimeId())
+		except (comtypes.COMError, OSError, ValueError):
+			return None
+		res.text, res.caret = text, max(0, min(off - start, len(text)))
+		res.key = (rid, text, res.caret)
+		res.rects = ia2.rects(t, start, end) or ia2.caretRect(t, off)
+		res.cur = ("ia2", el, t, start, end)
+		return res
+
+	def _ia2Grab(self, el, x, y, unit, res):
+		"""滑鼠指到的那一行（IAccessible2）。抓到了填好 res、回傳 True。"""
+		try:
+			cands = [el]
+			if el.CurrentControlType == 50030:
+				# 指到整份文件：找蓋住這一點的段落
+				cands = []
+				for c in self._ia2Children(el):
+					r = c.CurrentBoundingRectangle
+					if r.left <= x < r.right and r.top <= y < r.bottom:
+						cands.append(c)
+			for c in cands:
+				t = self._ia2Of(c)
+				if t is None:
+					continue
+				off = t.offsetAtPoint(x, y, ia2.COORD_SCREEN)
+				if off < 0:
+					# 行尾右邊、左邊邊界：照同一個高度找那一行（跟 TextPattern 一樣不用對準字）
+					r = c.CurrentBoundingRectangle
+					for xx in (r.left + 2, (r.left + r.right) // 2):
+						off = t.offsetAtPoint(xx, y, ia2.COORD_SCREEN)
+						if off >= 0:
+							break
+				if off < 0:
+					continue
+				start, end, text = ia2.lineAt(t, off, unit == UNIT_PARAGRAPH)
+				if not _hasText(text):
+					continue
+				self.cur = ("ia2", c, t, start, end)
+				res.text, res.rects = text, ia2.rects(t, start, end)
+				return True
+		except (comtypes.COMError, OSError, ValueError):
+			pass
+		return False
+
+	def _ia2Move(self, delta, unit, origin):
+		"""往前後一行（IAccessible2）：段落裡的下一行；段落的最後一行再往下是下一個段落。"""
+		_kind, el, t, start, end = self.cur
+		step = 1 if delta > 0 else -1
+		para = unit == UNIT_PARAGRAPH
+		scrolled = 0
+		text = ""
+		for _i in range(200):
+			nxt = None
+			if not para:
+				# 同一段的下一行、上一行
+				n = t.nCharacters
+				if step > 0 and end < n:
+					s, e, tx = t.textAtOffset(end, ia2.BOUNDARY_LINE)
+					if e > end:
+						nxt = (s, e, tx or "")
+				elif step < 0 and start > 0:
+					s, e, tx = t.textAtOffset(start - 1, ia2.BOUNDARY_LINE)
+					if s < start:
+						nxt = (s, e, tx or "")
+			if nxt is None:
+				# 換段落
+				sib, ts = self._ia2Sibling(el, step)
+				if sib is None:
+					# LibreOffice 只放畫面上看得到的段落：到了最後一個，捲一下再找
+					# （換頁的地方上下邊界很寬，要捲好幾下）
+					scrolled += 1
+					before = el.CurrentBoundingRectangle.top
+					if scrolled > 6 or not self._ia2Wheel(el, t, start, end, step):
+						return Result("end", origin=origin)
+					after = el.CurrentBoundingRectangle.top
+					log.debug("ia2 wheel %d: %d -> %d", scrolled, before, after)
+					if after == before:
+						return Result("end", origin=origin)  # 捲不動了：文件的頭尾
+					continue
+				el, t = sib, ts
+				nxt = ia2.lineAt(t, 0 if step > 0 else max(0, t.nCharacters - 1), para)
+			start, end, text = nxt
+			if _hasText(text):
+				break
+		else:
+			return Result("end", origin=origin)
+		rects = ia2.rects(t, start, end)
+		hostRect = self._hostRect(self.walker.GetParentElement(el))
+		if not rects or (hostRect and (rects[0][1] < hostRect[1] or rects[-1][1] + rects[-1][3] > hostRect[3])):
+			# 只露出一部分：捲一下
+			if self._ia2Wheel(el, t, start, end, step):
+				rects = ia2.rects(t, start, end)
+		self.cur = ("ia2", el, t, start, end)
+		return Result("move", text=text, rects=rects, origin=origin)
+
 	def _focusName(self, res, el):
 		"""焦點不在輸入框：按鈕、清單項目、桌面圖示、選單這類，顯示名稱（沒有游標）。"""
 		if el.CurrentControlType not in NAME_TYPES:
@@ -410,6 +662,15 @@ class Grabber:
 		res.cur = ("edit", hwnd, line)
 		return res
 
+	def _editGrab(self, hwnd, x, y, unit, res):
+		line = editLineAt(hwnd, x, y)
+		if line is not None:
+			text = editLine(hwnd, line, unit)
+			if text:
+				self.cur = ("edit", hwnd, line)
+				res.text, res.rects = text, editRects(hwnd, line)
+		return res
+
 	# ---- 滑鼠抓字 ----
 	def _job_grab(self, x, y, unit):
 		res = self._grab(x, y, unit)
@@ -426,6 +687,11 @@ class Grabber:
 		UIA = self.UIA
 		pt = UIA.tagPOINT(x, y)
 		res = Result("grab", x=x, y=y, origin="mouse")
+		hwnd = user32.WindowFromPoint(wt.POINT(x, y))
+		if hwnd and windowClass(hwnd).lower() in EDIT_CLASSES:
+			# 傳統 Edit 控制項（舊記事本）：直接問它。UI Automation 在舊記事本文字區左上角
+			# 會拿到輸入法的「中／英」指示器（看不見但還擋著），抓不到字
+			return self._editGrab(hwnd, x, y, unit, res)
 		try:
 			el = self.uia.ElementFromPoint(pt)
 		except comtypes.COMError:
@@ -468,16 +734,12 @@ class Grabber:
 				# 離字很遠（文件外面）：再看看是不是按鈕之類有名稱的
 			except comtypes.COMError:
 				pass
+		elif el.CurrentControlType in IA2_TYPES and self._ia2Grab(el, x, y, unit, res):
+			return res  # LibreOffice
 		cls = el.CurrentClassName or ""
 		hwnd = el.CurrentNativeWindowHandle
-		if hwnd and cls.lower() in ("edit", "tedit", "thunderrt6textbox"):
-			line = editLineAt(hwnd, x, y)
-			if line is not None:
-				text = editLine(hwnd, line, unit)
-				if text:
-					self.cur = ("edit", hwnd, line)
-					res.text, res.rects = text, editRects(hwnd, line)
-			return res
+		if hwnd and cls.lower() in EDIT_CLASSES:
+			return self._editGrab(hwnd, x, y, unit, res)
 		if el.CurrentControlType not in NAME_TYPES or not el.CurrentName:
 			# 拿到沒有字的外框：LINE（Qt）的對話區上面蓋著一層透明的框，訊息在旁邊的清單裡
 			inner = self._hitInside(el, x, y)
@@ -773,6 +1035,8 @@ class Grabber:
 			return Result("end", origin=origin)
 		if cur[0] == "edit":
 			return self._editMove(delta, unit, origin)
+		if cur[0] == "ia2":
+			return self._ia2Move(delta, unit, origin)
 		_kind, rng, host, _unit = cur
 		step = 1 if delta > 0 else -1
 		r = rng.Clone()
@@ -798,11 +1062,14 @@ class Grabber:
 		if not rects:
 			# 不在畫面上（或只露出一部分）：捲過去（往下讀時貼齊下緣，往上讀時貼齊上緣），
 			# 程式重新排版要一點時間，等位置出來（最多 0.5 秒）
-			try:
-				line.ScrollIntoView(step < 0)
-			except comtypes.COMError:
-				pass
-			rects = self._waitVisible(line, host, 3)
+			rects = []
+			if not self._isChrome(host):
+				# Chrome 不用：一行的範圍它不理，整段的範圍它會晚一點跳回頁首（Chrome 143）
+				try:
+					line.ScrollIntoView(step < 0)
+				except comtypes.COMError:
+					pass
+				rects = self._waitVisible(line, host, 3)
 			if not rects and self._scrollItem(line):
 				# Chrome 不理文字範圍的 ScrollIntoView：改叫那一行所在的元件捲過來
 				rects = self._waitVisible(line, host, 10)
@@ -822,15 +1089,29 @@ class Grabber:
 				return rects
 		return []
 
+	@staticmethod
+	def _isChrome(host):
+		try:
+			return host is not None and host.CurrentFrameworkId == "Chrome"
+		except comtypes.COMError:
+			return False
+
 	def _scrollItem(self, rng):
-		"""rng 所在的元件（或往上幾層）用 ScrollItemPattern 捲到畫面上。"""
+		"""rng 所在的元件（或往上幾層）用 ScrollItemPattern 捲到畫面上。
+		找到文件本身就停：Chrome 整段的範圍所在的元件是整份文件，叫它捲過來會跳回頁首。"""
 		UIA = self.UIA
 		try:
 			el = rng.GetEnclosingElement()
+			if el and el.CurrentControlType == 50030:
+				# 整段的範圍：改用這一段第一個字所在的元件
+				first = rng.Clone()
+				first.MoveEndpointByRange(ENDPOINT_END, first, ENDPOINT_START)
+				first.ExpandToEnclosingUnit(0)  # Character
+				el = first.GetEnclosingElement()
 		except comtypes.COMError:
 			return False
 		for _i in range(5):
-			if not el:
+			if not el or el.CurrentControlType == 50030:
 				return False
 			try:
 				p = el.GetCurrentPattern(SCROLL_ITEM_PATTERN)
@@ -896,6 +1177,13 @@ class Grabber:
 			return Result("rects")
 		if cur[0] == "edit":
 			return Result("rects", rects=editRects(cur[1], cur[2]))
+		if cur[0] == "ia2":
+			_kind, el, t, start, end = cur
+			host = self._hostRect(self.walker.GetParentElement(el))
+			rects = ia2.rects(t, start, end)
+			if host:  # 捲出文件的範圍：外框收起來
+				rects = [r for r in rects if r[1] + r[3] > host[1] and r[1] < host[3]]
+			return Result("rects", rects=rects)
 		if cur[0] == "el":
 			rects = self._elRect(cur[1])
 			if rects and not self._sameElementAt(cur[1], rects[0]):
@@ -986,6 +1274,12 @@ class Grabber:
 		rects = editRects(hwnd, n)
 		self.cur = ("edit", hwnd, n)
 		return Result("move", text=text, rects=rects, origin=origin)
+
+
+def windowClass(hwnd):
+	buf = ctypes.create_unicode_buffer(64)
+	user32.GetClassNameW(hwnd, buf, 64)
+	return buf.value
 
 
 def editLineAt(hwnd, x, y):

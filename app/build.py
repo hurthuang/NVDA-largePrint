@@ -53,6 +53,12 @@ def makeIcon(path):
 	app.Destroy()
 
 
+def wxCatalog():
+	import wx
+
+	return os.path.join(os.path.dirname(wx.__file__), "locale", "zh_TW", "LC_MESSAGES", "wxstd.mo")
+
+
 def main():
 	for d in (DIST, BUILD):
 		shutil.rmtree(d, ignore_errors=True)
@@ -69,6 +75,8 @@ def main():
 		# 注音的字型和資料、翻譯檔（core/zhuyin 用 __file__ 找資料，要放在一樣的相對位置）
 		"--add-data", f"{zh}{sep}core/zhuyin",
 		"--add-data", f"{os.path.join(ROOT, 'locale', 'zh_TW', 'LC_MESSAGES', 'nvda.mo')}{sep}locale/zh_TW/LC_MESSAGES",
+		# wx 自己的對話框按鈕（確定、取消）的中文翻譯（largeprint_app.useWxChinese）
+		"--add-data", f"{wxCatalog()}{sep}wx/locale/zh_TW/LC_MESSAGES",
 		# comtypes 執行時才產生的 UIA、SAPI 包裝，先產生好一起帶著
 		"--collect-submodules", "comtypes.gen",
 		"--hidden-import", "core.frame", "--hidden-import", "core.settingsui",

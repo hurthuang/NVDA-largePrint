@@ -999,6 +999,12 @@ class Controller(wx.Frame):
 		saveSettings(self.settings)
 		self._settingsMtime = self._mtime()
 
+	def resetSettings(self):
+		"""全部還原成預設值：這台電腦自己的設定（存好的組、自動檢查更新…）照舊。"""
+		self.settings = fromSnapshot({}, self.settings)
+		self._applySettings()
+		log.info("settings reset to defaults")
+
 	def exportSettings(self, path):
 		"""現在的設定＋所有存好的組，存成一個檔（給另一台電腦匯入）。"""
 		data = {
@@ -1244,6 +1250,25 @@ class Tray(wx.adv.TaskBarIcon):
 		return sub
 
 
+def useWxChinese():
+	"""wx 自己畫的對話框（輸入文字、選一個、下載進度）的按鈕用中文。
+	wxPython 開啟時把語系設回 C、也不載入自己的翻譯檔，這些按鈕原本是英文的 OK、Cancel。
+	只載入 wx 的翻譯（wxstd.mo），不改 C 語系（數字、日期的寫法不變）。"""
+	if getattr(sys, "frozen", False):
+		prefix = os.path.join(sys._MEIPASS, "wx", "locale")
+	else:
+		prefix = os.path.join(os.path.dirname(wx.__file__), "locale")
+	try:
+		wx.FileTranslationsLoader.AddCatalogLookupPathPrefix(prefix)
+		tr = wx.Translations()
+		wx.Translations.Set(tr)
+		tr.SetLanguage("zh_TW")
+		if not tr.AddStdCatalog():
+			log.warning("wx translations not found in %s", prefix)
+	except Exception:
+		log.warning("wx translations failed", exc_info=True)
+
+
 def main():
 	os.makedirs(DATA_DIR, exist_ok=True)
 	logging.basicConfig(
@@ -1252,6 +1277,7 @@ def main():
 	)
 	log.info("Large Print app %s", VERSION)
 	app = wx.App(False)
+	useWxChinese()
 	checker = wx.SingleInstanceChecker("LargePrintApp-" + wx.GetUserId())
 	if checker.IsAnotherRunning():
 		wx.MessageBox("大字顯示已經在執行了（在工作列右下角的通知區）。", APP_NAME)
