@@ -1,4 +1,4 @@
-# 自動更新：查 GitHub 上 LargePrint 的新版（測試版也算），下載 zip、核對 sha256、解壓縮，
+# 自動更新：查 GitHub 上 LargePrint 的新版（正式版只通知正式版，測試版兩種都通知），下載 zip、核對 sha256、解壓縮，
 # 等這個程式結束後用 robocopy 把新檔案蓋到現在的資料夾，再重新開啟。設定在 %APPDATA%，不受影響。
 
 import hashlib
@@ -21,6 +21,8 @@ REPO = "hurthuang/LargePrint"
 API = f"https://api.github.com/repos/{REPO}/releases?per_page=20"
 PAGE = f"https://github.com/{REPO}/releases"
 CHECK_EVERY = 24 * 3600
+# 測試版的檔名是 Beta-LargePrint-…：0.2.2 以前的更新程式不分正式、測試，但只認 LargePrint- 開頭，這樣就不會通知
+ASSETS = ("LargePrint-", "Beta-LargePrint-")
 UA = "LargePrint-app-updater"
 
 
@@ -51,8 +53,10 @@ def latest(current):
 		key = versionKey(rel.get("tag_name") or "")
 		if key is None or (cur is not None and key <= cur):
 			continue
+		if not key[1] and cur is not None and cur[1]:
+			continue  # 現在用的是正式版：不通知測試版
 		asset = next((a for a in rel.get("assets") or []
-			if a.get("name", "").startswith("LargePrint-") and a["name"].endswith(".zip")), None)
+			if a.get("name", "").startswith(ASSETS) and a["name"].endswith(".zip")), None)
 		if not asset:
 			continue
 		if best is None or key > best[0]:

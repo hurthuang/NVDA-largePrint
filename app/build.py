@@ -88,7 +88,8 @@ def main():
 	shutil.copy(os.path.join(HERE, "說明.txt"), os.path.join(out, "說明.txt"))
 	shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(out, "LICENSE.txt"))
 	# 壓縮：zip 裡是 LargePrint\ 整個資料夾
-	zpath = os.path.join(DIST, f"{NAME}-{VERSION}.zip")
+	beta = "Beta-" if "-" in VERSION else ""  # 為什麼要分：見 updater.ASSETS
+	zpath = os.path.join(DIST, f"{beta}{NAME}-{VERSION}.zip")
 	with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
 		for base, _dirs, files in os.walk(out):
 			for fn in files:
