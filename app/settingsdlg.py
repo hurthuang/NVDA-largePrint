@@ -189,7 +189,16 @@ class SettingsDialog(wx.Dialog):
 			choices=[label for _k, label in self.dimLevels])
 		self.dim.SetSelection([k for k, _l in self.dimLevels].index(c["dimOutside"]))
 
-		h.heading("語音（按 Ctrl+Alt+S 才念）")
+		h.heading("邊打邊念")
+		self.echoChars = h.addItem(wx.CheckBox(panel, label="打字時念出來：中文念剛打的字，英文遇到空白或標點時念單字"))
+		self.echoChars.SetValue(c["echoChars"])
+		self.echoSentences = h.addItem(wx.CheckBox(panel, label="打完一段再念一次：打逗號、句號、分號、冒號、問號、驚嘆號或按 Enter 時"))
+		self.echoSentences.SetValue(c["echoSentences"])
+
+		self.echoSymbols = h.addItem(wx.CheckBox(panel, label="念組字：注音念符號和聲調，倉頡念字根，英文念字母（注音、字根要 Word、Edge 這類讀得到組字的程式才有）"))
+		self.echoSymbols.SetValue(c["echoSymbols"])
+
+		h.heading("語音（按 Ctrl+Alt+S 念、邊打邊念共用）")
 		self.voices = [""] + ctl.voice.voices()
 		names = ["自動（中文（台灣）的語音）"] + self.voices[1:]
 		if c["voice"] and c["voice"] not in self.voices:
@@ -515,6 +524,9 @@ class SettingsDialog(wx.Dialog):
 		c["dimOutside"] = self.dimLevels[self.dim.GetSelection()][0]
 		c["voice"] = self.voices[self.voice.GetSelection()]
 		c["rate"] = self.rate.GetValue()
+		c["echoChars"] = self.echoChars.GetValue()
+		c["echoSentences"] = self.echoSentences.GetValue()
+		c["echoSymbols"] = self.echoSymbols.GetValue()
 		c["checkUpdates"] = self.checkUpdates.GetValue()
 		c["askAboutAddon"] = self.askAboutAddon.GetValue()
 		c["hotkeys"] = hotkeys.overrides(self.keys)

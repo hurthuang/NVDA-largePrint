@@ -3,6 +3,7 @@
 # SAPI 物件要在主執行緒（wx 的 STA）建立、使用。
 
 import logging
+import time
 
 import comtypes.client
 
@@ -18,6 +19,7 @@ class Voice:
 	def __init__(self, name="", rate=0, prefer="404"):
 		"""name：語音的名稱（空的就自動選）；prefer：自動選時先找這種語言（404＝中文（台灣）），沒有就用預設語音。"""
 		self._v = None
+		self._text, self._at, self._mouth, self._quiet = "", 0.0, False, 0
 		self.base = 0  # 這次念的字是從原文第幾個字開始
 		try:
 			self._v = comtypes.client.CreateObject("SAPI.SpVoice")
@@ -62,6 +64,7 @@ class Voice:
 		if not self._v:
 			return
 		self.base = base
+		self._text, self._at, self._mouth, self._quiet = text, time.monotonic(), False, 0
 		self._v.Speak(text, SVSF_ASYNC | SVSF_PURGE | SVSF_IS_NOT_XML)
 
 	def stop(self):
@@ -77,6 +80,32 @@ class Voice:
 			return not self._v or bool(self._v.WaitUntilDone(0))
 		except Exception:
 			return True
+
+	def heard(self):
+		"""聽得到的部分念完了（done 還要等後面約 0.6 秒的靜音，打字時接下一個字會太慢）。
+		中文：嘴形回到 0（沒聲音），而且已經念到最後一個字。英文字母沒有嘴形，用長度估。每 0.03 秒問一次。"""
+		if self.done():
+			return True
+		try:
+			s = self._v.Status
+			viseme = s.CurrentVisemeId if hasattr(s, "CurrentVisemeId") else s.VisemeId
+			if viseme:
+				self._mouth, self._quiet = True, 0
+				return False
+			if not self._mouth:
+				n = sum(1 for c in self._text if not c.isspace())
+				letters = max((len(w) for w in self._text.split()), default=1) == 1
+				if not self._text.isascii():
+					return False
+				need = 0.15 + n * (0.32 if letters else 0.17)
+				return time.monotonic() - self._at > need * 3 ** (-self._v.Rate / 10)
+			end = len(self._text)
+			while end and not self._text[end - 1].isalnum():
+				end -= 1
+			self._quiet += 1
+			return self._quiet >= 2 and s.InputWordPosition + s.InputWordLength >= end
+		except Exception:
+			return False
 
 	def speaking(self):
 		try:

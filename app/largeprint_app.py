@@ -1,6 +1,6 @@
 # 大字顯示（獨立版）：不用 NVDA，滑鼠指到哪一行，就用大字顯示那一行。給用滑鼠的低視力學生。
 # 畫大字、排版、注音跟 NVDA 附加元件共用 globalPlugins/largePrint/core/。
-# 預設不出聲；按 Ctrl+Alt+S 才用 Windows 內建語音念，念的時候大字跟著翻頁。
+# 預設不出聲；按 Ctrl+Alt+S 才用 Windows 內建語音念，念的時候大字跟著翻頁。設定可以打開邊打邊念（typeecho.py）。
 
 import ctypes
 import ctypes.wintypes as wt
@@ -35,10 +35,12 @@ from core.text import cleanText, locateCaret  # noqa: E402
 import autostart  # noqa: E402
 import diagnostics  # noqa: E402
 import grab  # noqa: E402
+import ime
 import hotkeys  # noqa: E402
 import highlight  # noqa: E402
 import magnifier  # noqa: E402
 import settingsdlg  # noqa: E402
+import typeecho  # noqa: E402
 import updater  # noqa: E402
 import voice  # noqa: E402
 from version import VERSION  # noqa: E402
@@ -85,6 +87,10 @@ DEFAULTS = {
 	"magnifyScale": 0,  # 組字放大幾倍；0＝自動（放大後的字跟大字差不多大）
 	"voice": "",  # 語音名稱；空的＝自動選中文（台灣）的語音
 	"rate": 0,  # 語速 -10～10
+	"echoChars": False,  # 邊打邊念：剛打的字、字母、單字
+	"echoSentences": False,  # 打完一句再念
+	"echoSymbols": False,  # 組字時念注音符號和聲調（讀得到組字的程式：Word、Edge）
+	"echoLast": "echoChars echoSentences",  # 用快速鍵關掉前開的是哪些，再按一次開回來
 	"hotkeys": {},  # 改過的快速鍵 {指令: ["Ctrl+Alt+]", …]}；沒寫的照 hotkeys.py 的預設
 	"askAboutAddon": True,  # NVDA 的大字顯示附加元件在執行時，問要不要關掉這個程式
 	"profiles": {},  # 多組設定 {名稱: 跟預設不一樣的設定}（上課、考試、外接螢幕…），從通知區選單換
@@ -192,6 +198,16 @@ def lastInputTick():
 # 按了鍵（或點了滑鼠、滾輪）之後多久內，游標那一行變了就跟過去（秒）
 CARET_WINDOW = 1.5
 CARET_POLL = 0.12
+ECHO_POLL = 0.06  # 邊打邊念開著時讀得勤一點，聲音才跟得上
+# 邊打邊念要知道剛剛按了什麼（只看這幾個鍵有沒有按過，不攔截、不記錄打的字）
+VK_ENTER, VK_CONTROL = 0x0D, 0x11
+ERASE_KEYS = (0x08, 0x2E)
+NAV_KEYS = (0x01, 0x02, 0x09, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28)  # 滑鼠、Tab、翻頁、Home／End、方向鍵
+UNDO_KEYS = (0x56, 0x58, 0x59, 0x5A)  # Ctrl+V、X、Y、Z
+VK_SPACE = 0x20
+KEY_RECENT = 1.0
+TONE_KEYS = {0x20: 1, 0x36: 2, 0x33: 3, 0x34: 4, 0x37: 5}  # 標準注音鍵盤的聲調：空白、6、3、4、7
+ECHO_KEYS = ("echoChars", "echoSentences", "echoSymbols")
 
 
 class Controller(wx.Frame):
@@ -238,6 +254,18 @@ class Controller(wx.Frame):
 		self._caretComp = None
 		self.voice = voice.Voice(self.settings["voice"], self.settings["rate"])
 		self._dialog = None
+		# 邊打邊念
+		self.echo = typeecho.TypeEcho()
+		self._echoing = False  # 現在念的是打的字（不是 Ctrl+Alt+S 念的）
+		self._echoPending = ""  # 還在念時又打的字：接著一起念
+		self._echoKind = None
+		self._keyAt = {"enter": 0.0, "erase": 0.0, "nav": 0.0, "paste": 0.0}
+		self._spaceAt = self._commitAt = 0.0  # 按空白、Enter（不是在選候選字）的時間：看組好的字什麼時候送出
+		self._tone = (None, 0.0)  # 剛剛按的聲調鍵、什麼時候
+		self._echoSymbol = ""  # 等著念的注音符號：只留最新的
+		self._compSeenAt = 0.0
+		self.echoTimer = wx.Timer(self)
+		self.Bind(wx.EVT_TIMER, self._onEchoTimer, self.echoTimer)
 		self.grabber = grab.Grabber(lambda res: wx.CallAfter(self._result, res))
 		self._hotkeyIds = {}
 		self.hotkeyFailed = []  # 註冊不了的按鍵（別的程式已經在用）：設定視窗會列出來
@@ -337,9 +365,13 @@ class Controller(wx.Frame):
 	def _checkComposition(self):
 		"""前景程式在組字、而且看得到組字小視窗（記事本、LINE 這類讀不到字的）：把那一塊放大顯示。"""
 		rect = None
-		if self.settings["magnifyComposition"]:
+		if self.settings["magnifyComposition"] or self.echoOn():
 			rect = magnifier.compositionRect() or self._caretComposition()
 		self._caretComp = rect
+		if rect:
+			self._compSeenAt = time.monotonic()
+		if not (self.settings["magnifyComposition"] and self.settings["followCaret"]):
+			rect = None
 		candShown = self._candText is not None and self.history and self.history[-1] == self._candText
 		if not rect or candShown or not self.active:
 			self._endMagnify()
@@ -441,11 +473,16 @@ class Controller(wx.Frame):
 			self._inputTick = tick
 			if pos == self._lastPos:
 				self._inputAt = now  # 滑鼠沒動卻有輸入：按鍵、點一下或滾輪
-		if (self.settings["followCaret"] and now - self._inputAt < CARET_WINDOW
-				and now - self._caretPolledAt >= CARET_POLL):
+		echoOn = self.echoOn()
+		if echoOn:
+			self._watchKeys(now)
+		self.grabber.wantPara = echoOn
+		follow = self.settings["followCaret"] or echoOn
+		if (follow and now - self._inputAt < CARET_WINDOW
+				and now - self._caretPolledAt >= (ECHO_POLL if echoOn else CARET_POLL)):
 			self._caretPolledAt = now
 			self.grabber.caret(self._unit())
-		if self.settings["followCaret"] and (now - self._inputAt < 3 or self.magnifier.shown()):
+		if follow and (now - self._inputAt < 3 or self.magnifier.shown()):
 			self._checkComposition()
 		if pos != self._lastPos:
 			self._lastPos = pos
@@ -494,7 +531,7 @@ class Controller(wx.Frame):
 		if same and self.frame.IsShown():
 			self._showHighlight(res.rects)
 			return
-		if self.voice.speaking():
+		if self.voice.speaking() and not self._echoing:
 			self.voice.stop()
 		if same:
 			self._refresh()  # 收起來之後又指回同一行
@@ -548,6 +585,8 @@ class Controller(wx.Frame):
 		if res.key is None:
 			return  # 焦點不在輸入框（或是密碼欄）
 		self._caretResAt = time.monotonic()
+		if self.echoOn():
+			self._typeEcho(res)
 		changed = res.key != self._caretKey
 		self._caretKey = res.key
 		if not changed or not self.settings["followCaret"] or time.monotonic() - self._inputAt > CARET_WINDOW:
@@ -562,7 +601,7 @@ class Controller(wx.Frame):
 			text, off = self._cleanCaret(res.text, res.caret)
 		if self._reading:
 			self._stopReading()
-		elif self.voice.speaking():
+		elif self.voice.speaking() and not self._echoing:
 			self.voice.stop()
 		self._candSaved = self._candText = None  # 選好字了：顯示送出後的那一行
 		self._mode = "caret"
@@ -607,7 +646,7 @@ class Controller(wx.Frame):
 		text = head + "　".join(labels)
 		if self._reading:
 			self._stopReading()
-		elif self.voice.speaking():
+		elif self.voice.speaking() and not self._echoing:
 			self.voice.stop()
 		self._mode = "caret"
 		# 排版只取選到的字附近、放得下的幾個；直排一個一行，跟微軟注音的選字框一樣（core.frame）
@@ -736,6 +775,7 @@ class Controller(wx.Frame):
 			self._probed = None
 			self._show(_("大字顯示已開啟"))
 		else:
+			self._stopEcho()
 			self._stopReading()
 			self._hideFrame()
 
@@ -744,6 +784,7 @@ class Controller(wx.Frame):
 		"""從目前這一頁一路念下去（念完這一行接著念下一行）；正在念就停止。"""
 		if not self.active or not self.history:
 			return
+		self._stopEcho()
 		if self._reading or self.voice.speaking():
 			self._stopReading()
 			return
@@ -763,6 +804,145 @@ class Controller(wx.Frame):
 		self._waitMove = False
 		self.voice.stop()
 		self.speakTimer.Stop()
+
+	# ---- 邊打邊念 ----
+	def echoOn(self):
+		return any(self.settings[k] for k in ECHO_KEYS)
+
+	def _watchKeys(self, now):
+		"""記下剛剛有沒有按過 Enter、刪除、方向鍵或滑鼠、貼上或復原。"""
+		def pressed(vk):
+			return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8001)
+		if pressed(VK_ENTER):
+			self._keyAt["enter"] = now
+			if self._candText is None:
+				self._commitAt = now
+		if pressed(VK_SPACE):
+			self._spaceAt = now
+			if self.settings["echoSymbols"]:
+				self._tone = (TONE_KEYS[VK_SPACE], now)
+		if any([pressed(vk) for vk in ERASE_KEYS]):
+			self._keyAt["erase"] = now
+		if any([pressed(vk) for vk in NAV_KEYS]):
+			self._keyAt["nav"] = now
+		if self.settings["echoSymbols"]:
+			for vk, tone in TONE_KEYS.items():
+				if vk != VK_SPACE and pressed(vk):
+					self._tone = (tone, now)
+		undo = any([pressed(vk) for vk in UNDO_KEYS])
+		if undo and ctypes.windll.user32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
+			self._keyAt["paste"] = now
+
+	def _typeEcho(self, res):
+		"""游標那一段變了：要念的念出來。"""
+		if res.para is None:
+			return
+		now = time.monotonic()
+		recent = {k: now - at < (0.4 if k == "nav" else KEY_RECENT) for k, at in self._keyAt.items()}
+		# 組字中讀不到字：記事本看組字小視窗。LINE 靠系統游標猜，前面的字被丟出組字區時會有一下子猜不到，
+		# 沒按 Enter 的話多等一會兒才當成送出
+		composing = not res.composition and bool(magnifier.compositionRect() or self._caretComp)
+		if not res.composition and not composing and not recent["enter"] and now - self._compSeenAt < 0.5:
+			composing = True
+		if now - self._inputAt > KEY_RECENT and now - self._compSeenAt > KEY_RECENT:
+			recent["paste"] = True  # 最近沒有按鍵：是程式自己改的字，不念
+		before = self.echo.state()
+		said = self.echo.update(res.para, now, composing=composing, chars=self.settings["echoChars"],
+			sentences=self.settings["echoSentences"], symbols=self.settings["echoSymbols"],
+			tone=self._tone[0] if now - self._tone[1] < 0.5 else None,
+			roots=ime.cangjie(), spaceAt=self._spaceAt, enterAt=self._commitAt, **recent)
+		if self.echo.state() != before:
+			# 這次的改變已經算進去了：之後打的字不受這次按鍵影響
+			self._keyAt["nav"] = self._keyAt["paste"] = 0.0
+		if len(said) > 1 and said[0][0] == typeecho.TONE:
+			# 聲調和成的字當一句念，中間不停頓；前一個字還沒念完（打得快）就不念聲調
+			tone, char = said.pop(0)[1], said[0][1]
+			if not (self._echoing and self._echoKind == typeecho.CHAR and not self.voice.heard()):
+				said[0] = (typeecho.CHAR, f"{tone} {char}")
+		for kind, text in said:
+			self._sayEcho(kind, text)
+
+	def _sayEcho(self, kind, text):
+		if self._reading:
+			self._stopReading()
+		busy = self._echoing and not self.voice.heard()
+		small = (typeecho.SYMBOL, typeecho.TONE)
+		if busy and kind in small and self._echoKind not in (typeecho.SYMBOL, typeecho.SENTENCE):
+			# 正在念字：不打斷。注音符號等念完再念（只留最新的），聲調就不念了
+			if kind == typeecho.SYMBOL:
+				self._echoSymbol = text
+			return
+		self._echoSymbol = ""  # 打了新的：舊的符號不用再念
+		if busy and kind == typeecho.CHAR and self._echoKind not in (typeecho.SENTENCE, typeecho.SYMBOL):
+			# 打得比念得快：接在後面一起念，不打斷念到一半的字
+			self._echoPending += text if not text.isascii() else f" {text} "
+			return
+		self._echoPending = ""
+		self._echoing = True
+		self._echoKind = kind
+		self.voice.speak(text)
+		self.echoTimer.Start(30)
+
+	def _onEchoTimer(self, evt):
+		if not self._echoing:
+			self.echoTimer.Stop()
+		elif (self._echoPending or self._echoSymbol) and self.voice.heard() or self.voice.done():
+			if self._echoPending:
+				text, self._echoPending = self._echoPending, ""
+				self._echoKind = typeecho.CHAR
+				self.voice.speak(text)
+			elif self._echoSymbol:
+				text, self._echoSymbol = self._echoSymbol, ""
+				self._echoKind = typeecho.SYMBOL
+				self.voice.speak(text)
+			else:
+				self._echoing = False
+				self.echoTimer.Stop()
+
+	def _stopEcho(self):
+		if self._echoing:
+			self._echoing = False
+			self._echoPending = self._echoSymbol = ""
+			self.echoTimer.Stop()
+			self.voice.stop()
+
+	def cmd_typeEcho(self):
+		"""邊打邊念開／關（存進設定）：關掉時記住開的是哪些，再按一次開回來。"""
+		c = self.settings
+		if self.echoOn():
+			c["echoLast"] = " ".join(k for k in ECHO_KEYS if c[k])
+			for k in ECHO_KEYS:
+				c[k] = False
+			text = "邊打邊念：關"
+		else:
+			last = [k for k in ECHO_KEYS if k in c["echoLast"].split()] or DEFAULTS["echoLast"].split()
+			for k in ECHO_KEYS:
+				c[k] = k in last
+			text = "邊打邊念：開"
+		saveSettings(c)
+		self._settingsMtime = self._mtime()
+		self.echo.reset()
+		if self.active and not self.locked:
+			self._show(text)
+		if not self.voice.ok:
+			self._show("這台電腦沒有可以用的語音")
+			return
+		self._stopEcho()
+		self._sayEcho(typeecho.SENTENCE, text)
+
+	def cmd_echoSymbols(self):
+		"""念／不念組字中的注音、字根（存進設定）。"""
+		c = self.settings
+		c["echoSymbols"] = not c["echoSymbols"]
+		saveSettings(c)
+		self._settingsMtime = self._mtime()
+		self.echo.reset()
+		text = "念組字" if c["echoSymbols"] else "不念組字"
+		if self.active and not self.locked:
+			self._show(text)
+		self._stopEcho()
+		if self.voice.ok:
+			self._sayEcho(typeecho.SENTENCE, text)
 
 	def _onSpeakTimer(self, evt):
 		if self.voice.done():
@@ -807,7 +987,7 @@ class Controller(wx.Frame):
 	def _turned(self):
 		self._manualPage = True
 		self._refresh()
-		if self._reading or self.voice.speaking():
+		if self._reading or (self.voice.speaking() and not self._echoing):
 			# 正在念：從翻到的這一頁接著念
 			text = self.currentView()[0]
 			off = self._pageStart(self.pageIndex)
@@ -1149,6 +1329,7 @@ class Controller(wx.Frame):
 	def quit(self):
 		self.mouseTimer.Stop()
 		self.speakTimer.Stop()
+		self.echoTimer.Stop()
 		self.settingsTimer.Stop()
 		self.highlightTimer.Stop()
 		self.addonTimer.Stop()
@@ -1211,6 +1392,7 @@ class Tray(wx.adv.TaskBarIcon):
 			("下一行" + k("next"), self.ctl.cmd_next),
 			("上一行" + k("previous"), self.ctl.cmd_previous),
 			(("改成抓一行" if c["paragraph"] else "改成抓整段") + k("unit"), self.ctl.cmd_unit),
+			(("關掉邊打邊念" if self.ctl.echoOn() else "邊打邊念") + k("typeEcho"), self.ctl.cmd_typeEcho),
 			("字放大" + k("bigger"), self.ctl.cmd_bigger),
 			("字縮小" + k("smaller"), self.ctl.cmd_smaller),
 			(("關掉注音" if c["zhuyin"] else "國字旁邊標注音") + k("zhuyin"), self.ctl.cmd_zhuyin),

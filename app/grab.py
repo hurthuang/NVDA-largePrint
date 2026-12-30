@@ -46,6 +46,7 @@ EM_GETLINECOUNT = 0xBA
 EM_LINEINDEX, EM_GETLINE, EM_LINELENGTH, EM_LINESCROLL = 0xBB, 0xC4, 0xC1, 0xB6
 EM_POSFROMCHAR, EM_CHARFROMPOS = 0xD6, 0xD7
 EM_GETSEL, EM_LINEFROMCHAR = 0xB0, 0xC9
+WM_GETTEXT, WM_GETTEXTLENGTH = 0x0D, 0x0E
 EDIT_CLASSES = ("edit", "tedit", "thunderrt6textbox")
 LEGACY_PATTERN = 10018
 IS_LEGACY_AVAILABLE = 30090
@@ -82,6 +83,9 @@ KEEP = object()
 
 # Windows 11 新版輸入法（微軟注音）的候選字：TextInputHost 裡的清單，選字時焦點跟著選到的字
 IME_HOSTS = ("textinputhost.exe",)
+# 終端機的畫面一直在重畫（執行結果、轉圈圈），分不出哪些是打的字：不做邊打邊念
+TERMINALS = ("windowsterminal.exe", "openconsole.exe", "conhost.exe", "wezterm-gui.exe", "alacritty.exe")
+COMPOSITION_READABLE = {"winword.exe", "msedge.exe", "chrome.exe", "brave.exe"}  # 組字中的字也讀得到，不用猜有沒有在組字
 MENU_OPENED = 20003
 TREE_DESCENDANTS = 4
 CAND_PANEL = "TEMPLATE_PART_CandidatePanel"
@@ -143,6 +147,7 @@ class Grabber:
 		self.cur = None
 		self._ia2Docs = {}  # LibreOffice 視窗 → 文件元件
 		self._ia2Last = None  # 上次游標所在的段落
+		self.wantPara = False  # 邊打邊念開著：游標那一行的結果多帶整段文字（Result.para）
 		self._thread = threading.Thread(target=self._run, name="largePrint-grab", daemon=True)
 		self._thread.start()
 
@@ -332,13 +337,15 @@ class Grabber:
 
 	def _caretOf(self, el, unit):
 		res = Result("caret", origin="caret")
-		res.caret = res.key = res.cur = None
+		res.caret = res.key = res.cur = res.para = None
+		res.composition = False  # 這個程式組字中的字讀得到
 		if not el:
 			return res
 		try:
 			if el.CurrentIsPassword:
 				return res  # 密碼欄不顯示
-			if processName(el.CurrentProcessId) in IME_HOSTS:
+			pid = el.CurrentProcessId
+			if processName(pid) in IME_HOSTS:
 				return res  # 候選字由 _onFocus 處理
 			ctype = el.CurrentControlType
 			if ctype in IA2_TYPES and not el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
@@ -388,6 +395,9 @@ class Grabber:
 			return res
 		res.text, res.caret = text, off
 		res.key = (rid, text, off)
+		if self.wantPara and processName(pid) not in TERMINALS:
+			res.para = self._paraOf(rid, caret)
+			res.composition = processName(pid) in COMPOSITION_READABLE
 		res.rects = self._rects(line)
 		if not res.rects:
 			# 空白行量不到範圍：用游標本身的位置（給外框、大字視窗避開）
@@ -533,6 +543,9 @@ class Grabber:
 			return None
 		res.text, res.caret = text, max(0, min(off - start, len(text)))
 		res.key = (rid, text, res.caret)
+		if self.wantPara:
+			_s, _e, para = ia2.lineAt(t, off, True)
+			res.para = (("ia2",), para[:off], para[off:])
 		res.rects = ia2.rects(t, start, end) or ia2.caretRect(t, off)
 		res.cur = ("ia2", el, t, start, end)
 		return res
@@ -623,6 +636,20 @@ class Grabber:
 		self.cur = ("ia2", el, t, start, end)
 		return Result("move", text=text, rects=rects, origin=origin)
 
+	@staticmethod
+	def _paraOf(rid, caret):
+		"""游標那一段：(哪個輸入框, 游標前面的字, 游標後面的字)；讀不到是 None。邊打邊念比較前後兩次用。
+		用整段不用一行：自動折行時字會換到別行。"""
+		try:
+			para = caret.Clone()
+			para.ExpandToEnclosingUnit(UNIT_PARAGRAPH)
+			after = para.Clone()
+			para.MoveEndpointByRange(ENDPOINT_END, caret, ENDPOINT_START)
+			after.MoveEndpointByRange(ENDPOINT_START, caret, ENDPOINT_START)
+			return rid, para.GetText(-1) or "", after.GetText(-1) or ""
+		except comtypes.COMError:
+			return None
+
 	def _focusName(self, res, el):
 		"""焦點不在輸入框：按鈕、清單項目、桌面圖示、選單這類，顯示名稱（沒有游標）。"""
 		if el.CurrentControlType not in NAME_TYPES:
@@ -640,8 +667,7 @@ class Grabber:
 		res.cur = ("el", el, text)
 		return res
 
-	@staticmethod
-	def _editCaret(res, hwnd):
+	def _editCaret(self, res, hwnd):
 		sel = user32.SendMessageW(hwnd, EM_GETSEL, 0, 0)
 		pos = (sel >> 16) & 0xFFFF  # 選取的結尾（沒選取時就是游標）；超過 65535 個字會不準
 		line = user32.SendMessageW(hwnd, EM_LINEFROMCHAR, pos, 0)
@@ -652,6 +678,8 @@ class Grabber:
 		off = max(0, min(pos - start, len(text)))
 		res.text, res.caret = text, off
 		res.key = (("edit", hwnd), text, off)
+		if self.wantPara:
+			res.para = editPara(hwnd, pos)
 		res.rects = editRects(hwnd, line)
 		if not res.rects:
 			p = _charPos(hwnd, start)
@@ -1306,6 +1334,20 @@ def editLine(hwnd, line, unit=UNIT_LINE):
 	ctypes.cast(buf, ctypes.POINTER(ctypes.c_ushort))[0] = n + 1  # 第一個 WORD 是緩衝區大小
 	got = user32.SendMessageW(hwnd, EM_GETLINE, line, ctypes.addressof(buf))
 	return buf.value[:got] or None
+
+
+def editPara(hwnd, pos):
+	"""傳統 Edit 控制項第 pos 個字所在的一段（自動換行時一段有好幾行）：同 Grabber._paraOf。"""
+	n = user32.SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0)
+	if n < 0 or n > 65535:
+		return None  # EM_GETSEL 超過 65535 個字不準
+	buf = ctypes.create_unicode_buffer(n + 1)
+	user32.SendMessageW(hwnd, WM_GETTEXT, n + 1, ctypes.addressof(buf))
+	text = buf.value
+	pos = min(pos, len(text))
+	start = max(text.rfind("\n", 0, pos), text.rfind("\r", 0, pos)) + 1
+	ends = [i for i in (text.find("\r", pos), text.find("\n", pos)) if i >= 0]
+	return ("edit", hwnd), text[start:pos], text[pos : min(ends) if ends else len(text)]
 
 
 def _charPos(hwnd, ch):

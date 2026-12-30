@@ -13,6 +13,8 @@ COMMANDS = [
 	("previous", "上一頁／上一行", ["Ctrl+Alt+PageUp", "Ctrl+Alt+["]),
 	("bigger", "字放大", ["Ctrl+Alt+="]),
 	("smaller", "字縮小", ["Ctrl+Alt+-"]),
+	("typeEcho", "邊打邊念開／關", ["Ctrl+Alt+E"]),
+	("echoSymbols", "念／不念組字（注音、字根、英文字母）", []),
 	("unit", "一行／整段", ["Ctrl+Alt+P"]),
 	("zhuyin", "注音開／關", ["Ctrl+Alt+B"]),
 	("settings", "設定", ["Ctrl+Alt+O"]),
