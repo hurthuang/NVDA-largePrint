@@ -87,6 +87,17 @@ def systemCaret():
 	return (gi.hwndCaret, pt.x, pt.y, r.right - r.left, r.bottom - r.top)
 
 
+def focusHwnd():
+	"""前景程式裡有焦點的視窗；沒有是 None。"""
+	fg = user32.GetForegroundWindow()
+	if not fg:
+		return None
+	gi = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+	if user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(fg, None), ctypes.byref(gi)) and gi.hwndFocus:
+		return gi.hwndFocus
+	return fg
+
+
 def imeChinese(hwnd):
 	"""輸入法開著、在中文模式（打的鍵會變成組字）。"""
 	ime = imm32.ImmGetDefaultIMEWnd(hwnd)

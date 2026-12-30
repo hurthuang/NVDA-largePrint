@@ -31,6 +31,31 @@ def texts(out):
 	return [t for _k, t in out]
 
 
+class Options(unittest.TestCase):
+	def test_punctuation(self):
+		"""標點一定要念：開頭就打、連著打、句子後面的下引號；一段的結尾接在那一段後面念。"""
+		self.assertEqual(texts(run(["，", "，，", "，，。"])), ["逗號", "逗號", "句號"])
+		self.assertEqual(texts(run(["好", "好。", "好。」"])), ["好", "好。 句號", "下引號"])
+		self.assertEqual(texts(run(["好", "好。"], chars=False)), ["好。"])
+
+	def test_no_tones(self):
+		steps = ["ㄨ", "ㄨㄛ", ("ㄨㄛˇ", "", {"tone": 3}), ("我", "", {"tone": 3})]
+		self.assertEqual(run(steps, symbols=True), [("symbol", "ㄨ"), ("symbol", "ㄛ"), ("symbol", "三聲"), ("char", "我")])
+		self.assertEqual(run(steps, symbols=True, tones=False), [("symbol", "ㄨ"), ("symbol", "ㄛ"), ("char", "我")])
+		direct = ["ㄨ", ("我", "", {"tone": 3})]
+		self.assertEqual(run(direct, symbols=True), [("symbol", "ㄨ"), ("tone", "三聲"), ("char", "我")])
+		self.assertEqual(run(direct, symbols=True, tones=False), [("symbol", "ㄨ"), ("char", "我")])
+
+	def test_enter_after_choosing(self):
+		"""用方向鍵選過候選字，按 Enter 送出照樣念。"""
+		nav, enter = {"nav": True}, {"enter": True, "enterAt": 1.2}
+		steps = ["前面", "前面我", "前面我門", ("前面我們", "", nav)] + [("前面我們", "", enter)] * 8
+		self.assertIn(("sentence", "我們"), run(steps, start=("前面", "")))
+		# 方向鍵離開、改的是別的地方：不算
+		steps = ["前面", "前面我", ("後面我", "", nav)] + [("後面我", "", enter)] * 8
+		self.assertNotIn("sentence", [k for k, _t in run(steps, start=("前面", ""))])
+
+
 class Recorded(unittest.TestCase):
 	def replay(self, name, **opts):
 		with open(os.path.join(HERE, "recorded.json"), encoding="utf-8") as f:
@@ -50,32 +75,35 @@ class Recorded(unittest.TestCase):
 		said = "".join(t for k, t in out if k == "char")
 		# 逐字念，順序對、不重複；第一個音節剛打完時輸入法先給「金」
 		self.assertEqual(said, "金天天氣很好我們一起去公園玩球然後在回家吃飯看書我了")
-		self.assertEqual([t for k, t in out if k == "sentence"], ["今天天氣很好我們一起去公園玩球然後再回家吃飯看書我了。"])
+		self.assertEqual([t for k, t in out if k == "sentence"], ["今天天氣很好我們一起去公園玩球然後再回家吃飯看書我了。 句號"])
 		self.assertEqual(texts(out)[-1], "刪除 句號")
 
 	def test_notepad_overflow(self):
 		"""打太長、前面的字被丟出組字區時不念，送出後念一次。"""
 		s = "今天天氣很好我們一起去公園玩球然後再回家吃飯看書" * 2
 		self.assertEqual(self.replay("notepad"), [
-			("char", s), ("sentence", s + "我了。"), ("delete", "刪除 句號")])
+			("char", s), ("sentence", s + "我了。 句號"), ("delete", "刪除 句號")])
 		self.assertEqual(self.replay("notepad", chars=False), [("sentence", s + "我了。")])
 
 
 class Rules(unittest.TestCase):
 	def test_letters_then_word(self):
-		self.assertEqual(run(letters("a cat "), symbols=True), [
+		self.assertEqual(run(letters("a cat "), letters=True), [
 			("char", "a"), ("char", "c"), ("char", "a"), ("char", "t"), ("word", "cat")])
-		# 不念組字：遇到空白、標點、國字才念整個字
+		# 不念字母：遇到空白、標點、國字才念整個字
 		self.assertEqual(run(letters("a cat ")), [("word", "a"), ("word", "cat")])
 		self.assertEqual(run(letters("cat,"), sentences=False), [("word", "cat"), ("char", "逗點")])
 		self.assertEqual(run(letters("don't ")), [("word", "don't")])
 		self.assertEqual(run(letters("2026年")), [("word", "2026"), ("char", "年")])
 		self.assertEqual(run(["o", "ok", "ok\n"], sentences=False), [("word", "ok")])
-		self.assertEqual(run(letters("ab "), symbols=True, chars=False, sentences=False), [("char", "a"), ("char", "b")])
+		self.assertEqual(run(letters("ab "), letters=True, chars=False, sentences=False), [("char", "a"), ("char", "b")])
+		# 念注音符號、念字母是分開的兩個開關
+		self.assertEqual(run(letters("ab "), symbols=True), [("word", "ab")])
+		self.assertEqual(run(["ㄐ", "ㄐㄧ", "幾", "幾a"], letters=True), [("char", "幾"), ("char", "a")])
 
 	def test_segments(self):
 		"""逗號、分號、冒號也是一段的結尾；頓號、數字裡的不算。"""
-		self.assertEqual([t for k, t in run(letters("今天，很好；對：好。")) if k == "sentence"], ["今天，", "很好；", "對：", "好。"])
+		self.assertEqual([t for k, t in run(letters("今天，很好；對：好。")) if k == "sentence"], ["今天， 逗號", "很好； 分號", "對： 冒號", "好。 句號"])
 		self.assertEqual([t for k, t in run(letters("一、二 1,000 12:30 a cat, and ")) if k == "sentence"], ["一、二 1,000 12:30 a cat,"])
 		self.assertEqual(run(letters("Yes, ")), [("word", "Yes"), ("char", "逗點")])  # 只有一個字：不重念
 		self.assertEqual(run(letters("今，"), sentences=False), [("char", "今"), ("char", "逗號")])
@@ -101,7 +129,7 @@ class Rules(unittest.TestCase):
 
 	def test_fast_english(self):
 		"""打得快：空白和下一個字母同一次讀到。"""
-		self.assertEqual(run(["ca", "cat", "cat d"], symbols=True)[-2:], [("word", "cat"), ("char", "d")])
+		self.assertEqual(run(["ca", "cat", "cat d"], letters=True)[-2:], [("word", "cat"), ("char", "d")])
 		self.assertEqual(run(["it is big", "it is big.", "it is big. o"])[-1], ("sentence", "it is big."))
 
 	def test_symbols(self):
@@ -157,8 +185,8 @@ class Rules(unittest.TestCase):
 		self.assertEqual(run([("他今", "好", {})] + [("他今", "好", at)] * 9, ("他", "好"))[-1], ("sentence", "今"))
 		# 換行（字馬上變了）、已經用句號念過整句、英文、倉頡：不多念
 		self.assertEqual(run(["今天", ("今天\n", "", at)] + [("今天\n", "", at)] * 9), [("char", "今天")])
-		self.assertEqual(run(["今", "今。"] + [("今。", "", at)] * 9), [("char", "今"), ("sentence", "今。")])
-		self.assertEqual(run(["c", "ca"] + [("ca", "", at)] * 9, symbols=True), [("char", "c"), ("char", "a")])
+		self.assertEqual(run(["今", "今。"] + [("今。", "", at)] * 9), [("char", "今"), ("sentence", "今。 句號")])
+		self.assertEqual(run(["c", "ca"] + [("ca", "", at)] * 9, letters=True), [("char", "c"), ("char", "a")])
 		self.assertEqual(run(["明"] + [("明", "", at)] * 9, roots=True), [("char", "明")])
 		# 換行後馬上打字：那次 Enter 不能又當成送出
 		nl = ["好", ("好\n", "", at), ("我", "", at)] + [("我", "", at)] * 9
@@ -169,7 +197,7 @@ class Rules(unittest.TestCase):
 
 	def test_two_sentences(self):
 		out = run(["你好", "你好。", "你好。再", "你好。再見", "你好。再見！"])
-		self.assertEqual(texts(out), ["你好", "句號", "再", "見", "再見！"])  # 「你好」剛整段念過，不重念
+		self.assertEqual(texts(out), ["你好", "句號", "再", "見", "再見！ 驚嘆號"])  # 「你好」剛整段念過，不重念
 
 	def test_enter(self):
 		enter = {"enter": True}

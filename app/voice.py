@@ -3,7 +3,9 @@
 # SAPI 物件要在主執行緒（wx 的 STA）建立、使用。
 
 import logging
+import re
 import time
+from xml.sax.saxutils import escape, quoteattr
 
 import comtypes.client
 
@@ -11,15 +13,52 @@ log = logging.getLogger("largePrint.app")
 
 SVSF_ASYNC = 1
 SVSF_PURGE = 2
+SVSF_IS_XML = 8
 SVSF_IS_NOT_XML = 16
 RUNNING = 2
+SAME = "same"  # 英文也用同一個語音
+
+_LATIN = "A-Za-z\u00c0-\u024f"
+# 一段英文：從字母開始，中間可以有空白、數字、半形標點，到最後一個英文單字為止（Windows 11 的 11 用中文念）
+_ENGLISH = re.compile(f"[{_LATIN}](?:[{_LATIN}0-9 \\t'’.,;:?!()\"“”&/\\-]*[{_LATIN}])?[0-9]*")
+_CJK = re.compile("[\u3040-\u30ff\u3100-\u312f\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]")
+
+
+def mixed(text, english):
+	"""英文的部分換成 english 這個語音：回傳 (SAPI 的 XML, 每個 XML 字元對到原文第幾個字)；沒有英文是 (None, None)。"""
+	if not _CJK.search(text):
+		spans = [(0, len(text))] if re.search(f"[{_LATIN}]", text) else []  # 整句沒有中文：數字也用英文念
+	else:
+		spans = [m.span() for m in _ENGLISH.finditer(text)]
+	if not spans:
+		return None, None
+	out, where = [], []
+
+	def add(xml, at):
+		out.append(xml)
+		where.extend([at] * len(xml))
+
+	pos = 0
+	for a, b in spans + [(len(text), len(text))]:
+		for i in range(pos, a):
+			add(escape(text[i]), i)
+		if b > a:
+			add(f"<voice required={quoteattr('Name=' + english)}>", a)
+			for i in range(a, b):
+				add(escape(text[i]), i)
+			add("</voice>", b - 1)
+		pos = b
+	return "".join(out), where
 
 
 class Voice:
-	def __init__(self, name="", rate=0, prefer="404"):
-		"""name：語音的名稱（空的就自動選）；prefer：自動選時先找這種語言（404＝中文（台灣）），沒有就用預設語音。"""
+	def __init__(self, name="", rate=0, prefer="404", english=""):
+		"""name：語音的名稱（空的就自動選）；prefer：自動選時先找這種語言（404＝中文（台灣）），沒有就用預設語音。
+		english：念英文的語音，空的自動選，SAME＝跟中文同一個。"""
 		self._v = None
 		self._text, self._at, self._mouth, self._quiet = "", 0.0, False, 0
+		self._english = None  # 念英文的語音（SAPI 的 Name），None＝不換
+		self._where = None  # 念的是 XML 時：每個字元對到原文第幾個字
 		self.base = 0  # 這次念的字是從原文第幾個字開始
 		try:
 			self._v = comtypes.client.CreateObject("SAPI.SpVoice")
@@ -27,7 +66,7 @@ class Voice:
 			log.warning("SAPI not available", exc_info=True)
 			self._v = None
 			return
-		self.configure(name, rate, prefer)
+		self.configure(name, rate, prefer, english)
 
 	def voices(self):
 		"""這台電腦的語音名稱。"""
@@ -40,7 +79,7 @@ class Voice:
 			pass
 		return out
 
-	def configure(self, name="", rate=0, prefer="404"):
+	def configure(self, name="", rate=0, prefer="404", english=""):
 		if not self._v:
 			return
 		try:
@@ -52,9 +91,23 @@ class Voice:
 			if pick is not None:
 				self._v.Voice = pick
 				log.info("voice: %s", pick.GetDescription())
+			self._english = self._pickEnglish(toks, english)
 			self._v.Rate = max(-10, min(10, int(rate)))
 		except Exception:
 			log.warning("choosing voice failed", exc_info=True)
+
+	def _pickEnglish(self, toks, english):
+		"""念英文用哪個語音；不用換（同一個、選的語音本來就是英文、沒有英文語音）是 None。"""
+		def isEnglish(t):
+			return any(x.strip().endswith("09") for x in (t.GetAttribute("Language") or "").lower().split(";"))
+		if english == SAME or isEnglish(self._v.Voice):
+			return None
+		pick = next((t for t in toks if english and t.GetDescription() == english), None)
+		if pick is None:
+			pick = next((t for t in toks if "409" in (t.GetAttribute("Language") or "").split(";")), None)
+		if pick is None:
+			pick = next((t for t in toks if isEnglish(t)), None)
+		return pick.GetAttribute("Name") if pick is not None else None
 
 	@property
 	def ok(self):
@@ -65,7 +118,13 @@ class Voice:
 			return
 		self.base = base
 		self._text, self._at, self._mouth, self._quiet = text, time.monotonic(), False, 0
-		self._v.Speak(text, SVSF_ASYNC | SVSF_PURGE | SVSF_IS_NOT_XML)
+		xml, self._where = mixed(text, self._english) if self._english else (None, None)
+		self._v.Speak(xml or text, SVSF_ASYNC | SVSF_PURGE | (SVSF_IS_XML if xml else SVSF_IS_NOT_XML))
+
+	def _wordAt(self, s):
+		"""念到 self._text 的第幾個字。"""
+		p = s.InputWordPosition
+		return self._where[min(p, len(self._where) - 1)] if self._where else p
 
 	def stop(self):
 		if self._v:
@@ -103,7 +162,7 @@ class Voice:
 			while end and not self._text[end - 1].isalnum():
 				end -= 1
 			self._quiet += 1
-			return self._quiet >= 2 and s.InputWordPosition + s.InputWordLength >= end
+			return self._quiet >= 2 and self._wordAt(s) + s.InputWordLength >= end
 		except Exception:
 			return False
 
@@ -118,6 +177,6 @@ class Voice:
 		try:
 			if not self.speaking():
 				return None
-			return self.base + self._v.Status.InputWordPosition
+			return self.base + self._wordAt(self._v.Status)
 		except Exception:
 			return None

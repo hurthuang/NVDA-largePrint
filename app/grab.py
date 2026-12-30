@@ -130,6 +130,7 @@ class Result:
 
 	def __init__(self, kind, text=None, rects=(), x=None, y=None, origin=None):
 		self.kind, self.text, self.rects, self.x, self.y, self.origin = kind, text, list(rects), x, y, origin
+		self.caretRects = []  # 抓一段時：游標那一行的位置（大字視窗避開這一行就好，整段可能太高）
 
 
 class Grabber:
@@ -280,6 +281,10 @@ class Grabber:
 					return
 			time.sleep(0.05)  # 剛打開，清單可能還沒填好
 
+	def candidatesOpen(self):
+		"""輸入法的候選字開著（大字沒有跟著游標、不顯示候選字時也知道）。"""
+		return self._candOpen
+
 	def _candEnd(self):
 		if self._candOpen:
 			self._candOpen = False
@@ -407,6 +412,13 @@ class Grabber:
 				a = []
 			res.rects = [(int(a[i]), int(a[i + 1]), max(2, int(a[i + 2])), int(a[i + 3]))
 				for i in range(0, len(a) - 3, 4) if a[i + 3] > 0]
+		elif unit == UNIT_PARAGRAPH and len(res.rects) > 1:
+			try:
+				row = caret.Clone()
+				row.ExpandToEnclosingUnit(UNIT_LINE)
+				res.caretRects = self._rects(row)
+			except comtypes.COMError:
+				pass
 		res.cur = ("uia", line, self._document(el), unit)
 		return res
 
@@ -547,6 +559,8 @@ class Grabber:
 			_s, _e, para = ia2.lineAt(t, off, True)
 			res.para = (("ia2",), para[:off], para[off:])
 		res.rects = ia2.rects(t, start, end) or ia2.caretRect(t, off)
+		if unit == UNIT_PARAGRAPH and len(res.rects) > 1:
+			res.caretRects = ia2.caretRect(t, off)
 		res.cur = ("ia2", el, t, start, end)
 		return res
 

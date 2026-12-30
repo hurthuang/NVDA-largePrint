@@ -91,7 +91,7 @@ msgid "&Position:"
 msgstr "位置(&P):"
 
 msgid "Maximum &height (percent of the screen):"
-msgstr "最高佔螢幕的百分比(&H):"
+msgstr "視窗最高（螢幕高度的 %）(&H)："
 
 msgid "Text &size (pixels):"
 msgstr "字的大小（像素）(&S):"
@@ -109,7 +109,7 @@ msgid "&Colors:"
 msgstr "配色(&C):"
 
 msgid "Opaci&ty (percent, 100 = opaque):"
-msgstr "不透明度（百分比，100＝不透明）(&T):"
+msgstr "不透明度（%，100＝不透明）(&T)："
 
 msgid "Heading levels, table rows and columns and other position &information:"
 msgstr "標題層級、表格欄列等位置資訊(&I):"
@@ -184,10 +184,10 @@ msgid "Display {n} (not connected)"
 msgstr "螢幕 {n}（現在沒接）"
 
 msgid "&Line spacing (percent of the text height):"
-msgstr "行距（字高的百分之幾）(&L)："
+msgstr "行距（%，100＝不加）(&L)："
 
 msgid "Ch&aracter spacing (percent of the text size):"
-msgstr "字距（字大小的百分之幾）(&A)："
+msgstr "字距（%，0＝不加）(&A)："
 
 msgid "Custom"
 msgstr "自選"

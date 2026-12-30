@@ -113,10 +113,13 @@ class TypeEcho:
 		return self._id, self._full, self._caret
 
 	def update(self, para, now, composing=False, enter=False, erase=False, nav=False, paste=False,
-			chars=True, sentences=True, symbols=False, tone=None, roots=False, spaceAt=0.0, enterAt=0.0):
+			chars=True, sentences=True, symbols=False, letters=False, tones=True, tone=None, roots=False,
+			spaceAt=0.0, enterAt=0.0):
 		"""para：(哪個輸入框, 游標前面的字, 游標後面的字)。composing：在組字、而且組字中的字讀不到。
 		enter、erase、nav、paste：剛剛按過 Enter、Backspace／Delete、方向鍵或滑鼠、貼上或復原。
-		symbols：念組字中的注音（要讀得到組字的程式：Word、Edge）；tone：剛剛按的聲調鍵 1～5，沒按是 None。
+		symbols：念組字中的注音（要讀得到組字的程式：Word、Edge）；letters：英文逐字母念；
+		tones：念注音時也念聲調；
+		tone：剛剛按的聲調鍵 1～5，沒按是 None。
 		roots：現在用倉頡打中文。spaceAt、enterAt：最近一次按空白、Enter 的時間（跟 now 同一個時鐘），沒按是 0。"""
 		oldRoots = self._roots
 		other = nav or paste or composing or para[0] != self._id
@@ -128,12 +131,14 @@ class TypeEcho:
 			self._roots, self._raw = "", (clean(para[1]), clean(para[2]))
 		if roots:
 			enterAt = 0.0  # 倉頡按空白就送出了，Enter 一定是換行
+		if not tones:
+			tone = None
 		old, moved = self._symbols, nav or paste or composing or para[0] != self._id
 		m = _COMPOSING.search(para[1] or "")
 		if m or not _BOPOMOFO.search(para[2] or ""):  # 注音跑到後面：游標還沒跟上，等下一次
 			self._symbols = m.group(0) if m else ""
 		now_ = self._symbols
-		self._letters = symbols  # 英文字母跟注音、字根同一層
+		self._letters = letters
 		out = self._text(para, now, composing, enter, erase, nav, paste, chars, sentences, enterAt)
 		if roots:
 			self._batch = None
@@ -151,6 +156,8 @@ class TypeEcho:
 			out = [(TONE, TONES[tone])] + out  # 按了聲調就直接成字，看不到聲調符號
 		elif old and tone and not chars and not now_ and not erase and not out:
 			out = [(TONE, TONES[tone])]
+		if not tones:
+			old, now_ = ("".join(c for c in s if c not in _TONE_MARKS) for s in (old, now_))
 		gone = [c for c in old if c not in now_]
 		new = [c for c in now_ if c not in old] if not out else list(now_)
 		if new:
@@ -226,6 +233,12 @@ class TypeEcho:
 				return self._commit(full, chars, sentences)
 			return []
 		old = self._full
+		if nav and not paste and self._batch:
+			# 還沒送出時用方向鍵、滑鼠選字：換掉的是剛剛打的字，按 Enter 送出時照樣要念
+			start, tail = self._batch
+			if (len(full) > start + tail and full[:start] == old[:start]
+					and full[len(full) - tail :] == old[len(old) - tail :]):
+				return self._settle(full, keep=True)
 		if nav or paste:
 			return self._settle(full)
 		if enter and not before.strip() and old.endswith(after):
@@ -324,7 +337,7 @@ class TypeEcho:
 			return self._enter(before.rstrip(" ")[:-1], chars, sentences)
 		said, self._said = self._said, ""
 		new = len(before) - len(ins)  # 這次打的從這裡開始
-		if sentences:
+		if sentences and ins.strip(_CLOSE):  # 只打了下引號、右括號：念名稱就好，那一段念過了
 			end = start = 0
 			for m in _SENTENCE_END.finditer(before):
 				# 英文標點要等後面的空白打出來才算
@@ -337,14 +350,20 @@ class TypeEcho:
 				s = before[start:].strip() if held else lastSentence(before[:end] + " ")
 				bare = _bare(s)
 				if bare and bare != _bare(said):
-					return [(SENTENCE, s)]
-				if not chars or not bare:
+					return [(SENTENCE, s + self._endName(s) if chars else s)]
+				if not chars:
 					return []
 		return self._pieces(before, new, chars, held)
 
+	@staticmethod
+	def _endName(s):
+		"""這一段最後打的標點念什麼（語音自己不念標點）。英文的句點、逗點打出來時已經念過了。"""
+		names = [NAMES[c] for c in s[len(s.rstrip(_END + _CLOSE)) :] if c in NAMES]
+		return " " + " ".join(names) if names else ""
+
 	def _pieces(self, before, new, chars, held):
 		"""before[new:] 是剛打的：國字、標點念出來；英文、數字打完（後面有空白、標點、國字）念整個單字，
-		還沒打完的逐字母念（跟注音、字根一樣，由「念組字」決定）。"""
+		還沒打完的逐字母念（有開「念英文字母」才念）。"""
 		letters, ins = self._letters, before[new:]
 		whole = held or len(ins) > 4  # 一次出來很多字（記事本送出組字）：英文直接念單字
 		out, said, silent = [], "", False  # silent：有還沒打完、沒念的單字
