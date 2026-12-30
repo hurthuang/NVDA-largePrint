@@ -57,6 +57,8 @@ IA2_WINDOWS = ("soffice.bin",)
 
 # 沒有 TextPattern 時，這些控制項用名稱（按鈕、連結、選單、清單項目…）；
 # 視窗、窗格、群組、文件的名稱多半是標題，指到空白處會一直跳出來，不用
+# 切換視窗的畫面（Alt+Tab、工作檢視）
+SWITCHERS = ("XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "TaskSwitcherWnd")
 NAME_TYPES = {
 	50000,  # Button
 	50002,  # CheckBox
@@ -130,6 +132,8 @@ class Result:
 
 	def __init__(self, kind, text=None, rects=(), x=None, y=None, origin=None):
 		self.kind, self.text, self.rects, self.x, self.y, self.origin = kind, text, list(rects), x, y, origin
+		self.row = None  # 自動朗讀用：游標那一行 (字, 在畫面上的高度)
+		self.name = ""  # 輸入框的名稱
 		self.caretRects = []  # 抓一段時：游標那一行的位置（大字視窗避開這一行就好，整段可能太高）
 
 
@@ -148,6 +152,7 @@ class Grabber:
 		self.cur = None
 		self._ia2Docs = {}  # LibreOffice 視窗 → 文件元件
 		self._ia2Last = None  # 上次游標所在的段落
+		self.wantRow = False  # 自動朗讀開著：多帶游標那一行（Result.row）和輸入框的名稱
 		self.wantPara = False  # 邊打邊念開著：游標那一行的結果多帶整段文字（Result.para）
 		self._thread = threading.Thread(target=self._run, name="largePrint-grab", daemon=True)
 		self._thread.start()
@@ -294,6 +299,12 @@ class Grabber:
 		if not el or processName(el.CurrentProcessId) not in IME_HOSTS:
 			if el:
 				self._docFocus = el
+				if self.wantRow and el.CurrentControlType == 50007 and windowClass(user32.GetForegroundWindow()) in SWITCHERS:
+					# Alt+Tab 選到的視窗：只有焦點通知拿得到，GetFocusedElement 只給外框
+					res = Result("switch", origin="caret")
+					res.text = el.CurrentName or ""
+					res.key = tuple(el.GetRuntimeId())
+					self.onResult(res)
 			self._candEnd()
 			return
 		panel = self.walker.GetParentElement(el)
@@ -348,7 +359,13 @@ class Grabber:
 			return res
 		try:
 			if el.CurrentIsPassword:
-				return res  # 密碼欄不顯示
+				# 密碼欄：只給欄位的名稱，打的內容不讀
+				name = (el.CurrentName or "").strip()
+				res.text = "密碼欄" if name in ("", "密碼", "密碼欄") else f"{name} 密碼欄"
+				res.key = (tuple(el.GetRuntimeId()), res.text, None)
+				res.rects = self._elRect(el)
+				res.cur = ("el", el, res.text)
+				return res
 			pid = el.CurrentProcessId
 			if processName(pid) in IME_HOSTS:
 				return res  # 候選字由 _onFocus 處理
@@ -417,6 +434,15 @@ class Grabber:
 				row = caret.Clone()
 				row.ExpandToEnclosingUnit(UNIT_LINE)
 				res.caretRects = self._rects(row)
+			except comtypes.COMError:
+				pass
+		if self.wantRow:
+			try:
+				row = caret.Clone()
+				row.ExpandToEnclosingUnit(UNIT_LINE)
+				rects = res.caretRects or res.rects
+				res.row = row.GetText(-1) or "", rects[0][1] if rects else 0
+				res.name = (el.CurrentName or "") if ctype == 50004 else ""
 			except comtypes.COMError:
 				pass
 		res.cur = ("uia", line, self._document(el), unit)
@@ -559,6 +585,9 @@ class Grabber:
 			_s, _e, para = ia2.lineAt(t, off, True)
 			res.para = (("ia2",), para[:off], para[off:])
 		res.rects = ia2.rects(t, start, end) or ia2.caretRect(t, off)
+		if self.wantRow:
+			at = ia2.caretRect(t, off) or res.rects
+			res.row = ia2.lineAt(t, off, False)[2], at[0][1] if at else 0
 		if unit == UNIT_PARAGRAPH and len(res.rects) > 1:
 			res.caretRects = ia2.caretRect(t, off)
 		res.cur = ("ia2", el, t, start, end)
@@ -701,6 +730,7 @@ class Grabber:
 				pt = wt.POINT(*p)
 				user32.ClientToScreen(hwnd, ctypes.byref(pt))
 				res.rects = [(pt.x, pt.y, 2, 20)]
+		res.row = text, res.rects[0][1] if res.rects else 0
 		res.cur = ("edit", hwnd, line)
 		return res
 
@@ -761,6 +791,8 @@ class Grabber:
 				rng.ExpandToEnclosingUnit(unit)
 				rects = self._rects(rng)
 				where = self._where(rects, x, y, self._hostRect(self._document(host)))
+				if not rects and self._elsewhere(rng, y):
+					where = "far"
 				if where == "hit":
 					text = rng.GetText(-1)
 					if self._betterName(rng, el, x, y, text, res, host, unit):
@@ -787,11 +819,54 @@ class Grabber:
 			inner = self._hitInside(el, x, y)
 			if inner is not None:
 				el = inner
+		if tp is not None and self._isBlock(el):
+			return self._blockLine(tp, el, x, y, host, unit, res)
 		if el.CurrentControlType in NAME_TYPES:
 			res.text = self._elText(el) or None
 			if res.text:
 				self.cur = ("el", el, res.text)  # 按鈕之類：不能往下一行，外框照樣跟著捲動
 				res.rects = self._elRect(el)
+		return res
+
+	@staticmethod
+	def _isBlock(el):
+		"""好幾行的一大塊文字（Chrome 裡的 PDF：整張表是一個文字元件）：不能當一行的名稱。"""
+		return el.CurrentControlType == 50020 and "\n" in (el.CurrentName or "").strip()
+
+	@staticmethod
+	def _elsewhere(rng, y):
+		"""量不到範圍的那一行，其實在別的高度：瀏覽器裡的 PDF 指到空白處時，
+		拿到的是最近的字，可能早就捲到畫面外了。"""
+		try:
+			r = rng.GetEnclosingElement().CurrentBoundingRectangle
+		except (comtypes.COMError, AttributeError, ValueError):
+			return False
+		return r.bottom > r.top and not r.top - 2 <= y < r.bottom + 2
+
+	def _blockLine(self, tp, el, x, y, host, unit, res):
+		"""一大塊文字（Chrome 裡的 PDF：整張表是一個元件）指到行和行之間：不念整塊，
+		找滑鼠那個高度的那一行；真的在空白處就維持原本的。"""
+		res.text = KEEP
+		try:
+			whole = tp.RangeFromChild(el)
+			line = whole.Clone()
+			line.MoveEndpointByRange(ENDPOINT_END, whole, ENDPOINT_START)
+			line.ExpandToEnclosingUnit(UNIT_LINE)
+			for _i in range(150):
+				for left, top, w, h in self._rects(line):
+					if top - 2 <= y < top + h + 2:
+						line.ExpandToEnclosingUnit(unit)
+						text = line.GetText(-1)
+						if _hasText(text):
+							self.cur = ("uia", line, self._document(host), unit)
+							res.text, res.rects = text, self._rects(line)
+						return res
+					if top > y:
+						return res
+				if line.Move(UNIT_LINE, 1) == 0 or line.CompareEndpoints(ENDPOINT_START, whole, ENDPOINT_END) >= 0:
+					break
+		except comtypes.COMError:
+			pass
 		return res
 
 	def _betterName(self, rng, el, x, y, text, res, host, unit):
@@ -803,6 +878,8 @@ class Grabber:
 			return False
 		try:
 			enc = rng.GetEnclosingElement()
+			if enc is not None and self._isBlock(enc):
+				return False
 			if enc is not None and enc.CurrentControlType in NAME_TYPES:
 				name = self._elText(enc) or ""
 				if _visible(name) > visible:
@@ -815,6 +892,8 @@ class Grabber:
 		inner = self._findAt(el, x, y, 0, count, 200) if el.CurrentControlType not in NAME_TYPES else None
 		if inner is None:
 			inner = self._hitInside(el, x, y, levels=2, budget=200)
+		if inner is not None and self._isBlock(inner):
+			return False
 		if inner is not None:
 			name = self._elText(inner) or ""
 			if _visible(name) > visible:
@@ -1025,7 +1104,9 @@ class Grabber:
 		except comtypes.COMError:
 			return []
 		a = list(a) if a else []
-		return [tuple(int(v) for v in a[i : i + 4]) for i in range(0, len(a) - 3, 4) if a[i + 2] > 0 and a[i + 3] > 0]
+		out = [tuple(int(v) for v in a[i : i + 4]) for i in range(0, len(a) - 3, 4) if a[i + 2] > 0 and a[i + 3] > 0]
+		# Chrome、Edge 的一段包含最後的換行，它的位置是下一行開頭、1 像素寬：算進去的話外框會框到下一行
+		return [r for r in out if r[2] > 2] or out
 
 	@staticmethod
 	def _hostRect(host):

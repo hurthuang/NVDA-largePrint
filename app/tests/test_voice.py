@@ -7,7 +7,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from voice import mixed  # noqa: E402
+from voice import mixed, parts  # noqa: E402
 
 
 def english(text):
@@ -31,6 +31,12 @@ class Mixed(unittest.TestCase):
 		self.assertEqual(english("我有 my cat & dog 很好"), ["my cat & dog"])
 		self.assertEqual(english("打開 Windows 11 的 Word，再存成 MP3。"), ["Windows", "Word", "MP3"])
 		self.assertEqual(english("他說 I don't know. OK? 然後 <b> 走"), ["I don't know. OK", "b"])
+
+	def test_parts(self):
+		for text in ("打開 Windows 11 的 Word，再存成 MP3。", "I am 15.", "我們去公園", "Word", "「OK」", "", "，。"):
+			got = parts(text)
+			self.assertEqual("".join(text[a:b] for _e, a, b in got), text)
+		self.assertEqual([(e, "打開 Word。"[a:b]) for e, a, b in parts("打開 Word。")], [(False, "打開 "), (True, "Word。")])
 
 
 if __name__ == "__main__":

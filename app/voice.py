@@ -24,12 +24,16 @@ _ENGLISH = re.compile(f"[{_LATIN}](?:[{_LATIN}0-9 \\t'’.,;:?!()\"“”&/\\-]*
 _CJK = re.compile("[\u3040-\u30ff\u3100-\u312f\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]")
 
 
+def englishSpans(text):
+	"""要用英文語音念的部分 [(開始, 結束)]。"""
+	if not _CJK.search(text):
+		return [(0, len(text))] if re.search(f"[{_LATIN}]", text) else []  # 整句沒有中文：數字也用英文念
+	return [m.span() for m in _ENGLISH.finditer(text)]
+
+
 def mixed(text, english):
 	"""英文的部分換成 english 這個語音：回傳 (SAPI 的 XML, 每個 XML 字元對到原文第幾個字)；沒有英文是 (None, None)。"""
-	if not _CJK.search(text):
-		spans = [(0, len(text))] if re.search(f"[{_LATIN}]", text) else []  # 整句沒有中文：數字也用英文念
-	else:
-		spans = [m.span() for m in _ENGLISH.finditer(text)]
+	spans = englishSpans(text)
 	if not spans:
 		return None, None
 	out, where = [], []
@@ -51,6 +55,25 @@ def mixed(text, english):
 	return "".join(out), where
 
 
+def parts(text):
+	"""照語音切開：[(是不是英文, 開始, 結束)]，沒有字可以念的（空白、標點）併進前一段。"""
+	out, pos = [], 0
+	for a, b in englishSpans(text) + [(len(text), len(text))]:
+		if a > pos:
+			if out and not any(c.isalnum() for c in text[pos:a]):
+				out[-1] = (True, out[-1][1], a)
+			else:
+				out.append((False, pos, a))
+		if b > a:
+			out.append((True, a, b))
+		pos = b
+	return out
+
+
+# Windows 設定裡加的語音（OneCore，例如雅婷、志威）：SAPI 的清單沒有，但可以直接拿來用
+ONECORE = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices"
+
+
 class Voice:
 	def __init__(self, name="", rate=0, prefer="404", english=""):
 		"""name：語音的名稱（空的就自動選）；prefer：自動選時先找這種語言（404＝中文（台灣）），沒有就用預設語音。
@@ -59,6 +82,10 @@ class Voice:
 		self._text, self._at, self._mouth, self._quiet = "", 0.0, False, 0
 		self._english = None  # 念英文的語音（SAPI 的 Name），None＝不換
 		self._where = None  # 念的是 XML 時：每個字元對到原文第幾個字
+		self._main = self._englishTok = None  # 選的語音、念英文的語音
+		self._split = False  # 有 OneCore 語音：不能在 XML 裡換語音，中英文切成一段一段念
+		self._streams = {}  # 切開念時：SAPI 的第幾段 -> (從原文第幾個字開始, 幾個字)
+		self._mouthStream = 0  # 最後一次看到嘴形是第幾段
 		self.base = 0  # 這次念的字是從原文第幾個字開始
 		try:
 			self._v = comtypes.client.CreateObject("SAPI.SpVoice")
@@ -68,30 +95,43 @@ class Voice:
 			return
 		self.configure(name, rate, prefer, english)
 
+	def _tokens(self):
+		"""這台電腦的語音：SAPI 5 的，再加 OneCore 的（名稱一樣的不重複）。"""
+		vs = self._v.GetVoices()
+		out = [vs.Item(i) for i in range(vs.Count)]
+		try:
+			cat = comtypes.client.CreateObject("SAPI.SpObjectTokenCategory")
+			cat.SetId(ONECORE, False)
+			vs = cat.EnumerateTokens()
+			names = {t.GetDescription() for t in out}
+			out += [t for t in (vs.Item(i) for i in range(vs.Count)) if t.GetDescription() not in names]
+		except Exception:
+			log.info("no OneCore voices")
+		return out
+
 	def voices(self):
 		"""這台電腦的語音名稱。"""
-		out = []
 		try:
-			vs = self._v.GetVoices()
-			for i in range(vs.Count):
-				out.append(vs.Item(i).GetDescription())
+			return [t.GetDescription() for t in self._tokens()]
 		except Exception:
-			pass
-		return out
+			return []
 
 	def configure(self, name="", rate=0, prefer="404", english=""):
 		if not self._v:
 			return
 		try:
-			vs = self._v.GetVoices()
-			toks = [vs.Item(i) for i in range(vs.Count)]
+			toks = self._tokens()
 			pick = next((t for t in toks if name and t.GetDescription() == name), None)
 			if pick is None:
 				pick = next((t for t in toks if prefer in (t.GetAttribute("Language") or "").lower().split(";")), None)
 			if pick is not None:
 				self._v.Voice = pick
 				log.info("voice: %s", pick.GetDescription())
-			self._english = self._pickEnglish(toks, english)
+			self._main = self._v.Voice
+			self._englishTok = self._pickEnglish(toks, english)
+			self._english = self._englishTok.GetAttribute("Name") if self._englishTok is not None else None
+			self._split = self._englishTok is not None and any(
+				t.Id.startswith(ONECORE) for t in (self._main, self._englishTok))
 			self._v.Rate = max(-10, min(10, int(rate)))
 		except Exception:
 			log.warning("choosing voice failed", exc_info=True)
@@ -107,7 +147,7 @@ class Voice:
 			pick = next((t for t in toks if "409" in (t.GetAttribute("Language") or "").split(";")), None)
 		if pick is None:
 			pick = next((t for t in toks if isEnglish(t)), None)
-		return pick.GetAttribute("Name") if pick is not None else None
+		return pick
 
 	@property
 	def ok(self):
@@ -118,12 +158,27 @@ class Voice:
 			return
 		self.base = base
 		self._text, self._at, self._mouth, self._quiet = text, time.monotonic(), False, 0
+		self._streams, self._mouthStream = {}, 0
+		if self._split:
+			self._where = None
+			self._speakParts(text)
+			return
 		xml, self._where = mixed(text, self._english) if self._english else (None, None)
 		self._v.Speak(xml or text, SVSF_ASYNC | SVSF_PURGE | (SVSF_IS_XML if xml else SVSF_IS_NOT_XML))
+
+	def _speakParts(self, text):
+		flags = SVSF_ASYNC | SVSF_PURGE | SVSF_IS_NOT_XML
+		for isEnglish, a, b in parts(text) or [(False, 0, len(text))]:
+			self._v.Voice = self._englishTok if isEnglish else self._main
+			self._streams[self._v.Speak(text[a:b], flags)] = (a, b - a)
+			flags = SVSF_ASYNC | SVSF_IS_NOT_XML
 
 	def _wordAt(self, s):
 		"""念到 self._text 的第幾個字。"""
 		p = s.InputWordPosition
+		if self._streams:
+			start, n = self._streams.get(s.CurrentStreamNumber, (0, 0))
+			return start + (p if p < n else 0)  # 剛換段時還是上一段的位置
 		return self._where[min(p, len(self._where) - 1)] if self._where else p
 
 	def stop(self):
@@ -150,7 +205,10 @@ class Voice:
 			viseme = s.CurrentVisemeId if hasattr(s, "CurrentVisemeId") else s.VisemeId
 			if viseme:
 				self._mouth, self._quiet = True, 0
+				self._mouthStream = s.CurrentStreamNumber
 				return False
+			if self._streams and self._mouth and self._mouthStream != max(self._streams):
+				return False  # 後面還有別的語音要念
 			if not self._mouth:
 				n = sum(1 for c in self._text if not c.isspace())
 				letters = max((len(w) for w in self._text.split()), default=1) == 1

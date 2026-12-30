@@ -25,6 +25,7 @@ HIGHLIGHT_COLOURS = [
 MAGNIFY_SCALES = [2, 3, 4, 5, 6, 8, 10, 12]
 HIGHLIGHT_WIDTHS =[("thin", "細"), ("medium", "中"), ("thick", "粗"), ("heavy", "很粗")]
 DWELLS = [50, 100, 150, 200, 300, 500, 800, 1000, 1500, 2000, 3000]  # 毫秒
+READ_DELAYS = [300, 500, 800, 1000, 1500, 2000]
 HIDES = [0, 100, 300, 500, 1000, 2000, 3000, 5000, 10000]
 DIM_LEVELS = [(0, "不調暗")] + [(p, f"暗 {p}%") for p in (5, 10, 15, 20, 25, 30, 40, 50)]
 
@@ -271,11 +272,20 @@ class SettingsDialog(wx.Dialog):
 		self.magnifyComposition.Enable(follow)
 		self.magnifyScale.Enable(follow and self.magnifyComposition.GetValue())
 		self.candVertical.Enable(follow)
+		self.readDelay.Enable(self.autoRead.GetValue())
 		self.echo["echoTone"].Enable(self.echo["echoComposition"].GetValue())
 		for w in (self.hlColour, self.hlWidth, self.hlFill, self.dim):
 			w.Enable(box)
 
 	def _speechPage(self, page, c):
+		h = page.group("自動朗讀")
+		self.autoRead = h.addItem(wx.CheckBox(h.parent, label="自動念滑鼠指到、鍵盤移到的字（按 Ctrl 停）(&R)"))
+		self.autoRead.SetValue(c["autoRead"])
+		self.autoRead.Bind(wx.EVT_CHECKBOX, lambda evt: self._enable())
+		self.readDelays, labels = msChoices(READ_DELAYS, c["autoReadMs"])
+		self.readDelay = h.addLabeledControl("滑鼠停多久才念(&W)：", wx.Choice, choices=labels)
+		self.readDelay.SetSelection(self.readDelays.index(c["autoReadMs"]))
+
 		h = page.group("邊打邊念")
 		self.echo = {}
 		for key, label in (
@@ -290,7 +300,7 @@ class SettingsDialog(wx.Dialog):
 			self.echo[key].SetValue(c[key])
 		self.echo["echoComposition"].Bind(wx.EVT_CHECKBOX, lambda evt: self._enable())
 
-		h = page.group("語音（朗讀、邊打邊念共用）")
+		h = page.group("語音（全部朗讀共用）")
 		self.voices = [""] + self.ctl.voice.voices()
 		names = ["自動（台灣中文）"] + self.voices[1:]
 		if c["voice"] and c["voice"] not in self.voices:
@@ -587,6 +597,8 @@ class SettingsDialog(wx.Dialog):
 		c["rate"] = self.rate.GetValue()
 		for key, box in self.echo.items():
 			c[key] = box.GetValue()
+		c["autoRead"] = self.autoRead.GetValue()
+		c["autoReadMs"] = self.readDelays[self.readDelay.GetSelection()]
 		c["checkUpdates"] = self.checkUpdates.GetValue()
 		c["askAboutAddon"] = self.askAboutAddon.GetValue()
 		c["hotkeys"] = hotkeys.overrides(self.keys)
