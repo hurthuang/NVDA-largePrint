@@ -21,14 +21,23 @@ SAME = "same"  # 英文也用同一個語音
 _LATIN = "A-Za-z\u00c0-\u024f"
 # 一段英文：從字母開始，中間可以有空白、數字、半形標點，到最後一個英文單字為止（Windows 11 的 11 用中文念）
 _ENGLISH = re.compile(f"[{_LATIN}](?:[{_LATIN}0-9 \\t'’.,;:?!()\"“”&/\\-]*[{_LATIN}])?[0-9]*")
+# 真的英文單字：兩個字母以上、沒有跟數字連在一起。「(A) 15000」只有代號，不算英文句子，數字用中文念
+_WORD = re.compile(f"(?<![{_LATIN}0-9])[{_LATIN}]{{2,}}(?![{_LATIN}0-9])")
+_CODE = re.compile(f"[{_LATIN}][{_LATIN}0-9]*")
 _CJK = re.compile("[\u3040-\u30ff\u3100-\u312f\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]")
 
 
 def englishSpans(text):
 	"""要用英文語音念的部分 [(開始, 結束)]。"""
-	if not _CJK.search(text):
-		return [(0, len(text))] if re.search(f"[{_LATIN}]", text) else []  # 整句沒有中文：數字也用英文念
-	return [m.span() for m in _ENGLISH.finditer(text)]
+	if not _CJK.search(text) and _WORD.search(text):
+		return [(0, len(text))]  # 整句英文：數字也用英文念
+	out = []
+	for m in _ENGLISH.finditer(text):
+		if _WORD.search(m[0]) or not re.search("[0-9]", m[0]):
+			out.append(m.span())
+		else:  # 只有代號（A) 3 (B）：一個一個分開，中間的數字用中文念
+			out += [(m.start() + c.start(), m.start() + c.end()) for c in _CODE.finditer(m[0])]
+	return out
 
 
 def mixed(text, english):

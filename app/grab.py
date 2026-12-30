@@ -31,6 +31,8 @@ user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
 user32.GetAncestor.restype = wt.HWND
 user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 
+TAIL = "\ufffc\r\n \u3000\xa0"  # 一段結尾的換行、空白、圖示（佔位字元）
+UNIT_CHAR = 0
 UNIT_LINE = 3
 UNIT_PARAGRAPH = 4
 TEXT_PATTERN = 10014
@@ -789,8 +791,16 @@ class Grabber:
 			try:
 				rng = tp.RangeFromPoint(pt)
 				rng.ExpandToEnclosingUnit(unit)
+				trimmed = unit == UNIT_PARAGRAPH and self._trimTail(rng)
 				rects = self._rects(rng)
 				where = self._where(rects, x, y, self._hostRect(self._document(host)))
+				if trimmed and where != "hit":
+					# 指到的是段落後面的圖示（網頁上一排圖示，下面各有名稱）：不是上一個的名稱，照一行找
+					unit = UNIT_LINE
+					rng = tp.RangeFromPoint(pt)
+					rng.ExpandToEnclosingUnit(unit)
+					rects = self._rects(rng)
+					where = self._where(rects, x, y, self._hostRect(self._document(host)))
 				if not rects and self._elsewhere(rng, y):
 					where = "far"
 				if where == "hit":
@@ -827,6 +837,30 @@ class Grabber:
 				self.cur = ("el", el, res.text)  # 按鈕之類：不能往下一行，外框照樣跟著捲動
 				res.rects = self._elRect(el)
 		return res
+
+	@staticmethod
+	def _trimTail(rng):
+		"""Chrome、Edge 的一段會連後面的圖示一起算進來（佔位字元 U+FFFC），
+		結尾的換行位置也算在圖示上：都去掉，只留看得到的字。有去掉就回傳 True。"""
+		try:
+			text = rng.GetText(-1) or ""
+			body = text.rstrip(TAIL)
+			tail = text[len(body):]
+			if not body or "\ufffc" not in tail and "\n" not in tail:
+				return False  # Word 的一段用 \r 結尾，沒有這個問題
+			r = rng.Clone()
+			for _i in range(len(text) - len(body) + 2):
+				if r.MoveEndpointByUnit(ENDPOINT_END, UNIT_CHAR, -1) == 0:
+					return False
+				now = r.GetText(-1) or ""
+				if now.rstrip(TAIL) != body:
+					return False  # 去過頭了：照原本的
+				if now == body:
+					rng.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_END)
+					return True
+		except comtypes.COMError:
+			pass
+		return False
 
 	@staticmethod
 	def _isBlock(el):
@@ -1174,6 +1208,8 @@ class Grabber:
 			# 到文件頭尾時有的程式 Move 照樣回報移動了，撐開卻還是同一行：沒有往前走就是到底了
 			if line.CompareEndpoints(ENDPOINT_START, rng, ENDPOINT_START) * step <= 0:
 				return Result("end", origin=origin)
+			if unit == UNIT_PARAGRAPH:
+				self._trimTail(line)
 			text = line.GetText(-1)
 			if text.strip() and text.strip() != "￼":
 				break
@@ -1344,7 +1380,8 @@ class Grabber:
 				return False
 			r2 = tp.RangeFromPoint(pt)
 			r2.ExpandToEnclosingUnit(unit)
-			return r2.GetText(-1) == rng.GetText(-1)
+			# 結尾的換行、圖示不比：rng 可能已經去掉了（_trimTail）
+			return (r2.GetText(-1) or "").rstrip(TAIL) == (rng.GetText(-1) or "").rstrip(TAIL)
 		except comtypes.COMError:
 			return False
 
