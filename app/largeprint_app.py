@@ -34,6 +34,7 @@ from core.text import cleanText, locateCaret  # noqa: E402
 
 import autoread  # noqa: E402
 import autostart  # noqa: E402
+import captions  # noqa: E402
 import diagnostics  # noqa: E402
 import grab  # noqa: E402
 import ime
@@ -95,6 +96,7 @@ DEFAULTS = {
 	"rate": 0,  # 語速 -10～10
 	"autoRead": False,  # 自動朗讀：滑鼠指到、鍵盤移到的念出來
 	"autoReadMs": 500,  # 滑鼠停多久才念（毫秒）
+	"capSpeak": False,  # 滑鼠停在 YouTube、Netflix 字幕上時念出來
 	"caretChar": False,  # 按上下左右、Home、End 時念游標所在的字（上下鍵不念整行）
 	"echoChars": False,  # 邊打邊念：打好的字、單字
 	"echoSentences": False,  # 打完一句再念
@@ -330,6 +332,10 @@ class Controller(wx.Frame):
 		# 目前顯示的那一則、它的位置、是不是一個詞一個詞加上去的
 		self._player = False
 		self._capPolledAt = self._capAt = 0.0
+		self.capVoice = captions.Speaker()
+		self._capSpeaking = False  # 現在念的是字幕
+		self._capSaid = ""  # 念的是哪一句（大字可能已經換到下一句了）
+		self._capCtrl = False  # 在字幕上按著 Ctrl：放開前按了別的鍵就是快速鍵，不算停
 		self._capText = None
 		self._capRects = []
 		self._capRolling = False
@@ -680,6 +686,7 @@ class Controller(wx.Frame):
 			return
 		if self.locked:
 			return  # 鎖住：滑鼠指到哪都不換、不收起來
+		self._speakCaption()
 		if self._hideAt is not None and now >= self._hideAt:
 			self._hideAt = None
 			if not self.voice.speaking():
@@ -704,33 +711,37 @@ class Controller(wx.Frame):
 		if not res.player:
 			self._player = False
 			self._probed = None  # 影片不在滑鼠下面了（捲走、換網頁）：照平常重新抓
+			self._leaveCaption()
 			return
 		if self.locked:
 			return
 		if res.caption:
 			self._showCaption(res)
-		elif self._onCaption() and self.frame.IsShown() and not self.voice.speaking():
+			return
+		self.capVoice.blank(time.monotonic())
+		if self._onCaption() and self.frame.IsShown() and not self.voice.speaking():
 			# 兩句中間沒有字幕：先留著上一句，太久沒有才收起來
 			if time.monotonic() - self._capAt > CAPTION_KEEP:
 				self._hideFrame()
 
 	def _showCaption(self, res):
-		"""字幕：預設不念（影片自己有聲音）。"""
+		"""字幕。影片自己有聲音，「念出字幕」打開才念。"""
 		moved = res.kind == "grab"  # 滑鼠剛移過來；不然是停著時字幕換了
 		self._capAt = time.monotonic()
 		self._hideAt = None
 		if not moved:
 			if self.browseIndex is not None or self._candSaved is not None:
 				return  # 正在看之前的句子、正在選字
-			if self.voice.speaking() and not self._echoing and not self._autoSpeaking:
+			if self.voice.speaking() and not self._echoing and not self._autoSpeaking and not self._capSpeaking:
 				return  # 按了念出來：念完再換
 			if self._mode == "caret" and ctypes.windll.user32.GetForegroundWindow() != res.root:
 				return  # 滑鼠停在影片上，正在別的視窗打字
-		elif self.voice.speaking() and not self._echoing:
+		elif self.voice.speaking() and not self._echoing and not self._capSpeaking:
 			self._stopReading()
 		text = self._textOf(res)
 		if not text:
 			return
+		self.capVoice.show(res.caption, text)
 		live = self._onCaption() and self._capRolling and res.caption.rolling
 		self._mode = "mouse"
 		self._capText, self._capRects, self._capRolling = text, res.rects, res.caption.rolling
@@ -748,6 +759,30 @@ class Controller(wx.Frame):
 			self._show(text)
 		self._showHighlight(res.rects)
 
+	def _speakCaption(self):
+		"""每次計時器都叫：念出字幕。別的正在念就等。"""
+		if self._capSpeaking and self.voice.done():
+			self._capSpeaking = False
+		if not self.settings["capSpeak"] or not self.voice.ok:
+			self.capVoice.pending = ""
+			return
+		text = self.capVoice.due(self._capSpeaking or self._reading or self._echoing or self._autoSpeaking)
+		if text and not nvdaRunning():
+			self._capSpeaking, self._capSaid = True, text
+			self._resume, self._paused, self._endText = None, "", ""
+			self.speakTimer.Stop()
+			self._manualPage = False
+			self.voice.speak(text)
+			if self.currentView()[0] == text:
+				self.speakTimer.Start(100)  # 大字放不下一頁：跟著翻頁
+
+	def _leaveCaption(self):
+		"""滑鼠移開字幕：不念了。"""
+		self.capVoice.gone()
+		if self._capSpeaking:
+			self._capSpeaking = False
+			self.voice.stop()
+
 	def _result_grab(self, res):
 		self._player = res.player
 		if self.locked:
@@ -757,6 +792,7 @@ class Controller(wx.Frame):
 		if res.caption:
 			self._showCaption(res)
 			return
+		self._leaveCaption()
 		text = self._textOf(res)
 		if not text:
 			# 沒有字的地方：滑鼠還停在這裡的話，停滿 hideMs 就收起大字
@@ -1087,7 +1123,7 @@ class Controller(wx.Frame):
 			off = None  # 這一則剛念完，文字游標在最後面：從下一則念
 		self._resume, self._paused, self._ended, self._endText = None, "", "", ""
 		self._reading = True
-		self._autoSpeaking = False
+		self._autoSpeaking = self._capSpeaking = False
 		self.auto.cancel()
 		self._waitMove = self._fromEnd = off is None
 		self._manualPage = False
@@ -1115,6 +1151,10 @@ class Controller(wx.Frame):
 			self._ctrlStopped = self._reading
 			self._quietCaret = False
 			self._stopPlace, self._stopKind = self._placeOf(), ""
+			self._capCtrl = self.settings["capSpeak"] and bool(self.capVoice.last) and not self.capVoice.muted
+			if self._capSpeaking:
+				self._capSpeaking = False
+				self.voice.stop()
 			if self._reading:
 				self._stopKind = "read"
 				self._stopReading()
@@ -1125,11 +1165,15 @@ class Controller(wx.Frame):
 						self._stopKind, self._resume = "auto", (text, autoread.stopAt(text, pos))
 				self._stopAuto()
 			self._endText = ""
-			if self._stopKind:
+			if self._stopKind or self._capCtrl:
 				self._otherKeys()  # 之前按過的不算
-		elif self._stopKind:
+		elif self._capCtrl or self._stopKind:
 			if self._otherKeys():
 				self._stopPlace, self._stopKind = None, ""  # Ctrl+C 這類組合鍵
+				self._capCtrl = False
+			elif not ctrl and self._capCtrl:
+				self._capCtrl, self._stopKind = False, ""
+				self.capVoice.mute()
 			elif not ctrl:
 				self._paused, self._stopKind = self._stopKind, ""
 				place, self._stopPlace = self._stopPlace, None
@@ -1235,6 +1279,7 @@ class Controller(wx.Frame):
 		self._keySpeech = False
 		self._paused = self._endText = ""
 		self._autoSpeaking = True
+		self._capSpeaking = False
 		view = self.currentView()[0]
 		if isinstance(view, MathText) and text.endswith(view):
 			text = MathText(text, view.mathml)
@@ -1399,7 +1444,7 @@ class Controller(wx.Frame):
 			return
 		self._echoPending = ""
 		self._echoTone = None
-		self._autoSpeaking = False
+		self._autoSpeaking = self._capSpeaking = False
 		self._endText = ""
 		self.auto.typed()
 		self._echoing = True
@@ -1465,6 +1510,10 @@ class Controller(wx.Frame):
 		"""念／不念英文字母（存進設定）。"""
 		self._toggleEcho("echoLetters", "念英文字母", "不念英文字母")
 
+	def cmd_capSpeak(self):
+		"""念出字幕開／關（存進設定）。"""
+		self._toggleEcho("capSpeak", "念出字幕：開", "念出字幕：關")
+
 	def cmd_caretChar(self):
 		"""上下左右鍵念游標所在的字：開／關（存進設定）。"""
 		self.chars.reset()
@@ -1499,6 +1548,8 @@ class Controller(wx.Frame):
 		pos = self.voice.position()
 		f = self.frame
 		text = self.currentView()[0]
+		if self._capSpeaking and text != self._capSaid:
+			return
 		if pos is None or pos < 0 or self._manualPage or f.layoutText != text or f.pageCount < 2:
 			return
 		loc = locateCaret(text, f.lines, pos)
@@ -1533,6 +1584,7 @@ class Controller(wx.Frame):
 			self._stopEcho()
 			self.auto.cancel()
 			self._autoSpeaking = self._autoOn and not self._reading
+			self._capSpeaking = False
 			text = self.currentView()[0]
 			off = self._pageStart(self.pageIndex)
 			self.voice.speak(text[off:], off)

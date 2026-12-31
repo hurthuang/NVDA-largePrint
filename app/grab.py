@@ -231,7 +231,7 @@ class Grabber:
 			self.UIA = UIA
 			self.uia = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
 			self.walker = self.uia.ControlViewWalker
-			self._captions = captions.Reader(self.uia, UIA, self.walker)
+			self._captions = captions.Reader(self.uia, UIA)
 			log.info("UI Automation ready")
 		except Exception:
 			# 打包版看不到錯誤輸出：一定要寫進記錄檔

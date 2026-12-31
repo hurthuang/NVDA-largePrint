@@ -14,6 +14,7 @@ COMMANDS = [
 	("bigger", "字放大", ["Ctrl+Alt+="]),
 	("smaller", "字縮小", ["Ctrl+Alt+-"]),
 	("autoRead", "自動朗讀開／關", ["Ctrl+Alt+R"]),
+	("capSpeak", "念出字幕開／關（YouTube、Netflix）", []),
 	("typeEcho", "邊打邊念開／關", ["Ctrl+Alt+E"]),
 	("echoSymbols", "念／不念組字（注音、倉頡字根）", []),
 	("echoLetters", "念／不念英文字母", []),

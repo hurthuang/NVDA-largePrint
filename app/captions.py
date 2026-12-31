@@ -1,6 +1,6 @@
-# YouTube 字幕：滑鼠停在字幕上時，一次讀整塊字幕。
+# YouTube、Netflix 字幕：滑鼠停在字幕上時，一次讀整塊字幕。
 # 自動產生的字幕每個詞是分開的元件，從文字範圍只拿得到一個詞；所以找播放器裡字幕的框
-# （class 有 caption-window），把裡面的字照順序接起來。在抓字的背景執行緒跑。
+# （SITES），把裡面的字照順序接起來。在抓字的背景執行緒跑。
 
 import ctypes
 import ctypes.wintypes as wt
@@ -16,8 +16,11 @@ user32.GetAncestor.restype = wt.HWND
 user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 
-PLAYER = "html5-video-player"
-WINDOW = "caption-window ytp-caption-window"  # 外面那層 ytp-caption-window-container 不算
+# (播放器的 class, 字幕框的 class)
+SITES = (
+	("html5-video-player", "caption-window ytp-caption-window"),  # YouTube；外面那層 ytp-caption-window-container 不算
+	("watch-video--player-view", "player-timedtext-text-container"),  # Netflix
+)
 BROWSERS = ("Chrome_WidgetWin", "MozillaWindowClass")
 NAME, RECT, TYPE, CLASS = 30005, 30001, 30003, 30012
 TEXT = 50020
@@ -89,7 +92,7 @@ def pick(caps, x, y, following=False):
 		h = cap.rects[0][3]
 		gap = max(0, top - y, y - bottom)
 		if following:
-			if gap > 4 * h:
+			if gap > max(6 * h, 130):  # 控制列出現時字幕往上推約 70 點，收起來又落回去
 				continue
 		elif gap > h // 2 or not left - 3 * h <= x <= right + 3 * h:
 			continue
@@ -98,14 +101,55 @@ def pick(caps, x, y, following=False):
 	return best and best[1]
 
 
+class Speaker:
+	"""念字幕：決定現在要不要念、念哪一句。只留最新的一句，念完手上這句才念它；自動產生的字幕不念。"""
+	GAP = 0.6  # 字幕不見這麼久之後又出現同樣的字：是另一句，要再念
+
+	def __init__(self):
+		self.gone()
+
+	def gone(self):
+		"""滑鼠離開字幕了：之後再指回來從頭開始。"""
+		self.last = self.pending = ""
+		self.muted = False
+		self._blankAt = None
+
+	def show(self, cap, text):
+		self._blankAt = None
+		if cap.rolling:
+			self.pending = ""
+		elif text != self.last:
+			self.last = text
+			self.pending = "" if self.muted else text
+
+	def blank(self, now):
+		"""兩句中間沒有字幕。還沒念的那一句留著。"""
+		if self._blankAt is None:
+			self._blankAt = now
+		elif now - self._blankAt >= self.GAP and not self.pending:
+			self.last = ""
+
+	def mute(self):
+		"""按了 Ctrl：這次停在字幕上都不念了。"""
+		self.muted, self.pending = True, ""
+
+	def due(self, busy):
+		if busy or not self.pending:
+			return ""
+		text, self.pending = self.pending, ""
+		return text
+
+
 class Reader:
-	def __init__(self, uia, UIA, walker):
-		self.uia, self.UIA, self.walker = uia, UIA, walker
+	def __init__(self, uia, UIA):
+		self.uia, self.UIA = uia, UIA
+		self.walker = uia.RawViewWalker  # Netflix 的播放器沒有名稱，一般檢視（ControlView）會略過
 		self._player = None
 		self.root = None  # 播放器在哪個視窗
 		self._following = False
 		self._area = None  # 最近的字幕在哪裡（左, 上, 右, 下）：兩句中間沒有字幕時，指到這裡也算
-		self._window = uia.CreatePropertyConditionEx(CLASS, WINDOW, MATCH_SUBSTRING)
+		self._sites = [(player, uia.CreatePropertyConditionEx(CLASS, window, MATCH_SUBSTRING)) for player, window in SITES]
+		self._window = None  # 這個播放器的字幕框要怎麼找
 		self._text = uia.CreatePropertyCondition(TYPE, TEXT)
 		self._cache = uia.CreateCacheRequest()
 		for prop in (NAME, RECT, CLASS):
@@ -122,16 +166,19 @@ class Reader:
 		return root if buf.value.startswith(BROWSERS) else None
 
 	def _playerAt(self, x, y):
-		"""滑鼠指著 YouTube 的影片（不是按鈕、進度列）就回播放器。"""
+		"""滑鼠指著 YouTube、Netflix 的影片（不是按鈕、進度列）就回播放器。"""
 		self.root = self._root(x, y)
 		if not self.root:
 			return None
 		el = self.uia.ElementFromPoint(self.UIA.tagPOINT(x, y))
 		if not el or el.CurrentControlType not in VIDEO_TYPES:
 			return None
-		for _i in range(6):
-			if PLAYER in (el.CurrentClassName or ""):
-				return el
+		for _i in range(14):
+			name = el.CurrentClassName or ""
+			for player, window in self._sites:
+				if player in name:
+					self._window = window
+					return el
 			el = self.walker.GetParentElement(el)
 			if not el:
 				return None

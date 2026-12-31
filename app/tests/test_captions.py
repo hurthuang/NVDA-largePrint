@@ -1,11 +1,11 @@
-# YouTube 字幕的規則：python tests/test_captions.py
+# YouTube、Netflix 字幕的規則：python tests/test_captions.py
 
 import os
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from captions import Caption, group, joinLines, pick  # noqa: E402
+from captions import Caption, Speaker, group, joinLines, pick  # noqa: E402
 
 
 class Words(unittest.TestCase):
@@ -39,10 +39,66 @@ class Pick(unittest.TestCase):
 		self.assertIsNone(pick(caps, 500, 600))
 		self.assertIsNone(pick(caps, 1100, 910))  # 同一個高度，但離字幕很遠
 
+	def test_controls_hide(self):
+		"""指到字幕時控制列把字幕往上推；收起來後單行字幕落到底部，還是同一塊。"""
+		self.assertTrue(pick([Caption(["單行"], [(260, 476, 250, 21)])], 385, 374, True))
+
 	def test_following(self):
 		self.assertIs(pick([self.high, self.low], 1100, 820, True), self.low)
 		self.assertIsNone(pick([self.high], 500, 910, True))
 		self.assertIsNone(pick([], 500, 910, True))
+
+
+class Speak(unittest.TestCase):
+	cap = Caption(["字"], [(0, 0, 10, 10)])
+	auto = Caption(["字"], [(0, 0, 10, 10)], True)
+
+	def setUp(self):
+		self.s = Speaker()
+
+	def test_each_once(self):
+		self.s.show(self.cap, "一")
+		self.assertEqual(self.s.due(False), "一")
+		self.s.show(self.cap, "一")
+		self.assertEqual(self.s.due(False), "")
+
+	def test_newest_only(self):
+		"""來不及念：手上這句念完，直接念最新的。"""
+		for t in "一二三":
+			self.s.show(self.cap, t)
+			self.assertEqual(self.s.due(True), "")
+		self.assertEqual(self.s.due(False), "三")
+		self.assertEqual(self.s.due(False), "")
+
+	def test_blank(self):
+		"""還沒念的句子，字幕先不見了也要念；隔一下又出現同樣的字是另一句。"""
+		self.s.show(self.cap, "好")
+		self.s.blank(1.0)
+		self.s.blank(2.0)
+		self.assertEqual(self.s.due(False), "好")
+		self.s.show(self.cap, "好")
+		self.s.blank(3.0)
+		self.s.blank(3.2)
+		self.s.show(self.cap, "好")
+		self.assertEqual(self.s.due(False), "")
+		self.s.blank(4.0)
+		self.s.blank(4.7)
+		self.s.show(self.cap, "好")
+		self.assertEqual(self.s.due(False), "好")
+
+	def test_mute(self):
+		"""按 Ctrl 之後不念；滑鼠移開再回來才念。"""
+		self.s.show(self.cap, "一")
+		self.s.mute()
+		self.s.show(self.cap, "二")
+		self.assertEqual(self.s.due(False), "")
+		self.s.gone()
+		self.s.show(self.cap, "二")
+		self.assertEqual(self.s.due(False), "二")
+
+	def test_auto_generated(self):
+		self.s.show(self.auto, "一")
+		self.assertEqual(self.s.due(False), "")
 
 
 if __name__ == "__main__":

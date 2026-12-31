@@ -286,6 +286,10 @@ class SettingsDialog(wx.Dialog):
 		self.readDelay = h.addLabeledControl("滑鼠停多久才念(&W)：", wx.Choice, choices=labels)
 		self.readDelay.SetSelection(self.readDelays.index(c["autoReadMs"]))
 
+		h = page.group("字幕")
+		self.capSpeak = h.addItem(wx.CheckBox(h.parent, label="滑鼠停在 YouTube、Netflix 字幕上時念出來（按 Ctrl 停）(&N)"))
+		self.capSpeak.SetValue(c["capSpeak"])
+
 		h = page.group("移動游標")
 		self.caretChar = h.addItem(wx.CheckBox(h.parent, label="上下左右鍵只念游標所在的字（不念整行）(&A)"))
 		self.caretChar.SetValue(c["caretChar"])
@@ -609,6 +613,7 @@ class SettingsDialog(wx.Dialog):
 			c[key] = box.GetValue()
 		c["autoRead"] = self.autoRead.GetValue()
 		c["caretChar"] = self.caretChar.GetValue()
+		c["capSpeak"] = self.capSpeak.GetValue()
 		c["autoReadMs"] = self.readDelays[self.readDelay.GetSelection()]
 		c["checkUpdates"] = self.checkUpdates.GetValue()
 		c["askAboutAddon"] = self.askAboutAddon.GetValue()
