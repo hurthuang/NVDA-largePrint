@@ -83,7 +83,10 @@ def main():
 		"--collect-submodules", "comtypes.gen",
 		# 數學式：MathJax、MathCAT（getmath.py 準備的）
 		"--add-data", f"{os.path.join(HERE, 'math')}{sep}math",
+		"--add-data", f"{os.path.join(HERE, 'licenses')}{sep}licenses",
 		"--hidden-import", "wx.html2",
+		# 畫數學式的 WebView2：執行時才載入，PyInstaller 找不到，要自己帶
+		"--add-binary", f"{os.path.join(os.path.dirname(wxCatalog()), *[os.pardir] * 3, 'WebView2Loader.dll')}{sep}wx",
 		"--hidden-import", "core.frame", "--hidden-import", "core.settingsui",
 		os.path.join(HERE, "largeprint_app.py"),
 	]
