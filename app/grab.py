@@ -14,8 +14,10 @@ import time
 import comtypes
 import comtypes.client
 
+import autoread
 import captions
 import ia2
+import magnifier
 import mathspeech
 import wordmath
 
@@ -51,6 +53,7 @@ EM_GETLINECOUNT = 0xBA
 EM_LINEINDEX, EM_GETLINE, EM_LINELENGTH, EM_LINESCROLL = 0xBB, 0xC4, 0xC1, 0xB6
 EM_POSFROMCHAR, EM_CHARFROMPOS = 0xD6, 0xD7
 EM_GETSEL, EM_LINEFROMCHAR = 0xB0, 0xC9
+EM_SETSEL, EM_SCROLLCARET = 0xB1, 0xB7
 WM_GETTEXT, WM_GETTEXTLENGTH = 0x0D, 0x0E
 EDIT_CLASSES = ("edit", "tedit", "thunderrt6textbox")
 LEGACY_PATTERN = 10018
@@ -206,6 +209,10 @@ class Grabber:
 			if self._jobs:
 				return
 		self._add(("captions", x, y))
+
+	def placeCaret(self, cur, view, off):
+		"""把文字游標移到 cur 那一行（段）裡，大字的字 view 的第 off 個字前面。"""
+		self._add(("place", cur, view, off))
 
 	def stop(self):
 		with self._cond:
@@ -1498,6 +1505,90 @@ class Grabber:
 			return inner is not None and bool(self.uia.CompareElements(inner, el))
 		except comtypes.COMError:
 			return False
+
+	# ---- 文字游標移到念到的地方 ----
+	def _job_place(self, cur, view, off):
+		"""只在焦點就在那個輸入框或文件、而且沒有選取文字時移；做不到就不動。"""
+		if cur[0] == "edit":
+			self._placeEdit(cur[1], cur[2], view, off)
+		elif cur[0] == "ia2":
+			self._placeIa2(cur, view, off)
+		elif cur[0] == "uia":
+			self._placeUia(cur[1], view, off)
+
+	def _placeEdit(self, hwnd, line, view, off):
+		sel = user32.SendMessageW(hwnd, EM_GETSEL, 0, 0)
+		if magnifier.focusHwnd() != hwnd or sel & 0xFFFF != (sel >> 16) & 0xFFFF:
+			return
+		start = user32.SendMessageW(hwnd, EM_LINEINDEX, line, 0)
+		i = autoread.rawIndex(editLine(hwnd, line) or "", view, off)
+		if start < 0 or i is None:
+			return
+		user32.SendMessageW(hwnd, EM_SETSEL, start + i, start + i)
+		user32.SendMessageW(hwnd, EM_SCROLLCARET, 0, 0)
+
+	def _placeIa2(self, cur, view, off):
+		_kind, el, t, start, end = cur
+		pid = wt.DWORD()
+		user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+		if el.CurrentProcessId != pid.value:
+			return
+		if self._ia2Last is not None and self._ia2Selected(self._ia2Last):
+			return
+		i = autoread.rawIndex(t.text(start, end) or "", view, off)
+		if i is not None:
+			t.setCaretOffset(start + i)
+
+	def _ia2Selected(self, el):
+		"""LibreOffice 游標所在的段落有沒有選取文字。"""
+		try:
+			t = self._ia2Of(el)
+			return t is not None and t.nSelections > 0 and len(set(t.selection(0))) > 1
+		except (comtypes.COMError, OSError, ValueError):
+			return False
+
+	def _placeUia(self, line, view, off):
+		el = self.uia.GetFocusedElement()
+		if not el or el.CurrentIsPassword or el.CurrentControlType not in (50003, 50004, 50020, 50030):
+			return
+		if processName(el.CurrentProcessId) in TERMINALS or not el.GetCurrentPropertyValue(IS_TEXT_PATTERN_AVAILABLE):
+			return
+		if (el.CurrentControlType == 50030 and el.GetCurrentPropertyValue(IS_VALUE_PATTERN_AVAILABLE)
+				and el.GetCurrentPropertyValue(VALUE_IS_READ_ONLY) is True):
+			return  # 網頁這類唯讀的文件（同 _caretOf）
+		tp = el.GetCurrentPattern(TEXT_PATTERN).QueryInterface(self.UIA.IUIAutomationTextPattern)
+		doc = tp.DocumentRange
+		# 念的字要在有焦點的輸入框裡（別的文件的範圍會出錯，由 _run 接住）
+		if (line.CompareEndpoints(ENDPOINT_START, doc, ENDPOINT_START) < 0
+				or line.CompareEndpoints(ENDPOINT_START, doc, ENDPOINT_END) > 0):
+			return
+		sel = tp.GetSelection()
+		if not sel or sel.Length != 1:
+			return
+		sel = sel.GetElement(0)
+		if sel.CompareEndpoints(ENDPOINT_START, sel, ENDPOINT_END) != 0:
+			return
+		i = autoread.rawIndex(line.GetText(-1) or "", view, off)
+		if i is None:
+			return
+		want = len(autoread.seen(view[:off]))
+		r = line.Clone()
+		r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
+		if i:
+			r.Move(UNIT_CHAR, i)
+		for _n in range(5):
+			# Word 的欄位、數學式算字數的方法不一樣：量一下前面有幾個字，差多少再移多少
+			before = line.Clone()
+			before.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
+			d = want - len(autoread.seen(before.GetText(-1)))
+			if d == 0:
+				break
+			if r.Move(UNIT_CHAR, d) == 0:
+				return
+		else:
+			return
+		r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
+		r.Select()
 
 	def canMove(self):
 		"""目前這一行可以往前後移（文件裡的字；按鈕之類不行）。"""

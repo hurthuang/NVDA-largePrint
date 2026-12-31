@@ -316,6 +316,8 @@ class SettingsDialog(wx.Dialog):
 		self.voiceEn = h.addLabeledControl("英文語音(&E)：", wx.Choice, choices=names)
 		self.voiceEn.SetSelection(self.voicesEn.index(c["voiceEnglish"]))
 		self.rate = h.addLabeledControl("語速（-10 最慢，0 正常，10 最快）(&Y)：", wx.SpinCtrl, min=-10, max=10, initial=c["rate"])
+		self.stopCaret = h.addItem(wx.CheckBox(h.parent, label="按 Ctrl 停止朗讀時，文字游標移到念到的地方(&M)"))
+		self.stopCaret.SetValue(c["stopCaret"])
 
 	def _generalPage(self, page, c):
 		h = page.group("啟動與更新")
@@ -595,6 +597,7 @@ class SettingsDialog(wx.Dialog):
 		c["voice"] = self.voices[self.voice.GetSelection()]
 		c["voiceEnglish"] = self.voicesEn[self.voiceEn.GetSelection()]
 		c["rate"] = self.rate.GetValue()
+		c["stopCaret"] = self.stopCaret.GetValue()
 		for key, box in self.echo.items():
 			c[key] = box.GetValue()
 		c["autoRead"] = self.autoRead.GetValue()

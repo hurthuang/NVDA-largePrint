@@ -185,5 +185,36 @@ class TestStartIn(unittest.TestCase):
 		self.assertIsNone(autoread.startIn("", "好的", "", None))
 
 
+class TestStopAt(unittest.TestCase):
+	def test_clause(self):
+		self.assertEqual(autoread.stopAt("甲乙，丙丁戊。己庚", 4), 3)
+		self.assertEqual(autoread.stopAt("甲乙，丙丁戊。己庚", 1), 0)
+
+	def test_finished(self):
+		self.assertEqual(autoread.stopAt("甲乙，丙丁戊。", None), 3)
+		self.assertEqual(autoread.stopAt("甲乙，丙丁戊。", 7), 3)
+
+	def test_before_start(self):
+		self.assertEqual(autoread.stopAt("甲乙", -5), 0)
+		self.assertEqual(autoread.stopAt("", None), 0)
+
+
+class TestRawIndex(unittest.TestCase):
+	def test_plain(self):
+		self.assertEqual(autoread.rawIndex("甲乙丙", "甲乙丙", 2), 2)
+
+	def test_leading_space_and_object(self):
+		self.assertEqual(autoread.rawIndex("\u3000\u3000\ufffc甲乙\u200b丙\r", "甲乙丙", 2), 6)
+
+	def test_start_skips_indent(self):
+		self.assertEqual(autoread.rawIndex("\u3000甲乙", "甲乙", 0), 1)
+
+	def test_end(self):
+		self.assertEqual(autoread.rawIndex("甲乙\r", "甲乙", 2), 3)
+
+	def test_different_text(self):
+		self.assertIsNone(autoread.rawIndex("甲乙丙丁", "甲乙", 1))
+
+
 if __name__ == "__main__":
 	unittest.main()

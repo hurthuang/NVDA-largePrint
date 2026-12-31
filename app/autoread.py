@@ -28,6 +28,31 @@ def resumeAt(text, pos):
 	return i
 
 
+def stopAt(text, pos):
+	"""朗讀停在第 pos 個字（None＝剛好念完）：文字游標要放在哪個字前面——那一小句的開頭。"""
+	last = max((i for i, c in enumerate(text) if c.isalnum()), default=0)
+	return resumeAt(text, last if pos is None else max(0, min(pos, last)))
+
+
+def seen(text):
+	"""看得到的字（不算空白、佔位字元、零寬字元）。"""
+	return [c for c in text or "" if not c.isspace() and c not in "\ufffc\u200b\u200c\u200d\u2060\ufeff"]
+
+
+def rawIndex(raw, view, off):
+	"""大字的字（view，整理過）的第 off 個字，是原文 raw 的第幾個字；不是同一段是 None。
+	整理時只會拿掉空白、看不見的字元，部首換回國字也是一個換一個，所以數看得到的字。"""
+	if len(seen(raw)) != len(seen(view)):
+		return None
+	k = len(seen(view[:off]))
+	for i, c in enumerate(raw):
+		if seen(c):
+			if k == 0:
+				return i
+			k -= 1
+	return len(raw)
+
+
 def _edited(old, new):
 	"""同一行打了字、刪了字（不是換到別行）：前後相同的部分佔一半以上。"""
 	n = min(len(old), len(new))
