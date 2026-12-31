@@ -235,6 +235,8 @@ def lastInputTick():
 # 按了鍵（或點了滑鼠、滾輪）之後多久內，游標那一行變了就跟過去（秒）
 CARET_WINDOW = 1.5
 CARET_POLL = 0.12
+CAPTION_POLL = 0.2  # 滑鼠停在影片上時，多久看一次字幕
+CAPTION_KEEP = 5  # 沒有字幕多久才收起上一句
 ECHO_POLL = 0.06  # 邊打邊念開著時讀得勤一點，聲音才跟得上
 # 邊打邊念要知道剛剛按了什麼（只看這幾個鍵有沒有按過，不攔截、不記錄打的字）
 VK_ENTER, VK_CONTROL = 0x0D, 0x11
@@ -319,10 +321,18 @@ class Controller(wx.Frame):
 		self.auto = autoread.AutoRead(self.settings["autoReadMs"] / 1000)
 		self._autoOn = self._autoSpeaking = False  # _autoSpeaking：現在念的是自動朗讀的
 		self._moveKeyAt = -9.0  # 上次按方向鍵、Tab、翻頁鍵的時間（不含滑鼠）
+		# YouTube 字幕：滑鼠停在影片上（要一直看字幕）、上次看的時間、上次有字幕的時間、
+		# 目前顯示的那一則、它的位置、是不是一個詞一個詞加上去的
+		self._player = False
+		self._capPolledAt = self._capAt = 0.0
+		self._capText = None
+		self._capRects = []
+		self._capRolling = False
 		self._mathWaiting = False
 		self._mathRects = None  # 目前這個數學式的位置：畫好之後放外框
 		self._ctrlDown = False
 		self._ctrlStopped = False  # 這次按下 Ctrl 時停掉了 Ctrl+Alt+S 的朗讀
+		self._ctrlStoppedAuto = False  # 停掉的是自動朗讀
 		self._resume = None  # 朗讀停在哪裡：(那一則的字, 第幾個字)
 		self._autoMovedAt = 0.0  # 上次交給自動朗讀時，滑鼠是什麼時候動的
 		self._fg = None
@@ -408,7 +418,22 @@ class Controller(wx.Frame):
 	def _recentMouse(self):
 		if self._mode == "caret" and self._caretRects and not self._dodge:
 			return None  # 打字時：大字視窗避開游標那一行，不是滑鼠
-		return self._lastPos or cursorPos()
+		pos = self._lastPos or cursorPos()
+		if self._onCaption() and self._capRects:
+			# 看字幕：大字也不要擋到字幕（滑鼠可能在字幕上面一點）
+			r = self.frame.GetRect()
+			top, bottom = min(c[1] for c in self._capRects), max(c[1] + c[3] for c in self._capRects)
+			if not r.y <= pos[1] < r.y + r.height and top < r.y + r.height and r.y < bottom:
+				return pos[0], (top + bottom) // 2
+		return pos
+
+	def fixedLines(self):
+		"""自動產生的字幕一個詞一個詞加上去：大字固定兩行高。"""
+		return 2 if self._capRolling and self._onCaption() else 0
+
+	def _onCaption(self):
+		"""大字現在顯示的是字幕。"""
+		return bool(self._capText and self.history and self.browseIndex is None and self.history[-1] == self._capText)
 
 	def composing(self):
 		return False
@@ -497,6 +522,10 @@ class Controller(wx.Frame):
 			self._compBase = None
 			return None
 		hwnd, x, y, cw, ch = c
+		if grab.windowProcess(hwnd) in grab.COMPOSITION_READABLE:
+			# Word、瀏覽器組字中的字讀得到，不用猜；捲動時系統游標也會動，猜了會弄錯
+			self._compBase = None
+			return None
 		now = time.monotonic()
 		if self._compBase is None or self._compBase[:2] != (hwnd, self._caretKey):
 			# 游標那一行變了（選好字送出、方向鍵、打英文）：從這裡重新量
@@ -506,7 +535,9 @@ class Controller(wx.Frame):
 		if (x, y) != self._sysCaretAt[:2]:
 			self._sysCaretAt = (x, y, now)
 		bx, by = self._compBase[2:]
-		if (x, y) == (bx, by):
+		if x == bx:
+			if y != by:
+				self._compBase = (hwnd, self._caretKey, x, y)  # 只有上下移動：畫面捲動了，不是組字
 			return None
 		if self._caretResAt < self._sysCaretAt[2] + 0.05:
 			return self._caretComp  # UIA 還沒讀到游標動之後的那一行：先維持原狀
@@ -628,6 +659,9 @@ class Controller(wx.Frame):
 			self._hideAt = None
 			if not self.voice.speaking():
 				self._hideFrame()
+		if self._player and self._probed == pos and now - self._capPolledAt >= CAPTION_POLL:
+			self._capPolledAt = now
+			self.grabber.captions(*pos)
 		if now - self._movedAt < self.settings["dwellMs"] / 1000 or self._probed == pos:
 			return
 		self._probed = pos
@@ -638,11 +672,66 @@ class Controller(wx.Frame):
 			return
 		getattr(self, "_result_" + res.kind)(res)
 
+	def _result_caption(self, res):
+		"""滑鼠停在影片上不動：字幕換了就跟著換。"""
+		if (res.x, res.y) != self._lastPos:
+			return  # 滑鼠已經移走了
+		if not res.player:
+			self._player = False
+			self._probed = None  # 影片不在滑鼠下面了（捲走、換網頁）：照平常重新抓
+			return
+		if self.locked:
+			return
+		if res.caption:
+			self._showCaption(res)
+		elif self._onCaption() and self.frame.IsShown() and not self.voice.speaking():
+			# 兩句中間沒有字幕：先留著上一句，太久沒有才收起來
+			if time.monotonic() - self._capAt > CAPTION_KEEP:
+				self._hideFrame()
+
+	def _showCaption(self, res):
+		"""字幕：預設不念（影片自己有聲音）。"""
+		moved = res.kind == "grab"  # 滑鼠剛移過來；不然是停著時字幕換了
+		self._capAt = time.monotonic()
+		self._hideAt = None
+		if not moved:
+			if self.browseIndex is not None or self._candSaved is not None:
+				return  # 正在看之前的句子、正在選字
+			if self.voice.speaking() and not self._echoing and not self._autoSpeaking:
+				return  # 按了念出來：念完再換
+			if self._mode == "caret" and ctypes.windll.user32.GetForegroundWindow() != res.root:
+				return  # 滑鼠停在影片上，正在別的視窗打字
+		elif self.voice.speaking() and not self._echoing:
+			self._stopReading()
+		text = self._textOf(res)
+		if not text:
+			return
+		live = self._onCaption() and self._capRolling and res.caption.rolling
+		self._mode = "mouse"
+		self._capText, self._capRects, self._capRolling = text, res.rects, res.caption.rolling
+		self.auto.blank()
+		if self.history and self.browseIndex is None and self.history[-1] == text:
+			if not self.frame.IsShown():
+				self._refresh()
+		elif live:
+			# 自動字幕一個詞一個詞加上去：換掉同一則，不要每個詞都多一則
+			self.history[-1] = text
+			self.pageIndex = 0
+			self._manualPage = False
+			self._refresh()
+		else:
+			self._show(text)
+		self._showHighlight(res.rects)
+
 	def _result_grab(self, res):
+		self._player = res.player
 		if self.locked:
 			return  # 鎖住前送出去、鎖住後才回來的
 		if res.text is grab.KEEP:
 			return  # 行和行之間、字的旁邊：大字維持原本的
+		if res.caption:
+			self._showCaption(res)
+			return
 		text = self._textOf(res)
 		if not text:
 			# 沒有字的地方：滑鼠還停在這裡的話，停滿 hideMs 就收起大字
@@ -890,6 +979,9 @@ class Controller(wx.Frame):
 		fn = getattr(self, "cmd_" + name, None) if name else None
 		# 朗讀時按 Ctrl+Alt+… ：按下 Ctrl 就先停了。Ctrl+Alt+S 本來就是要停；換行、調整大小的接著念
 		stopped, self._ctrlStopped = self._ctrlStopped, False
+		if self._ctrlStoppedAuto and name in ("next", "previous"):
+			self._autoSpeaking = True  # 自動朗讀念到一半翻頁：從翻到的那一頁接著念
+		self._ctrlStoppedAuto = False
 		if stopped and name == "speak":
 			return
 		if stopped and name in ("next", "previous"):
@@ -976,6 +1068,7 @@ class Controller(wx.Frame):
 		ctrl = bool(ctypes.windll.user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
 		if ctrl and not self._ctrlDown:
 			self._ctrlStopped = self._reading
+			self._ctrlStoppedAuto = self._autoSpeaking and not self._reading
 			if self._reading:
 				self._stopReading()
 			elif self._autoOn:
@@ -1034,8 +1127,11 @@ class Controller(wx.Frame):
 		view = self.currentView()[0]
 		if isinstance(view, MathText) and text.endswith(view):
 			text = MathText(text, view.mathml)
-		self.voice.speak(text)
-		if self.history and text == self.currentView()[0]:
+		start = autoread.startIn(view, text, self.auto.rowText(), self._caretOff if self._mode == "caret" else None)
+		self.voice.speak(text, start or 0)
+		if start is None:
+			self.speakTimer.Stop()  # 大字顯示的是別的字：不要照這次的念法翻頁
+		else:
 			self._manualPage = False
 			self.speakTimer.Start(100)  # 好幾頁的字：大字跟著翻頁
 
@@ -1278,7 +1374,7 @@ class Controller(wx.Frame):
 		pos = self.voice.position()
 		f = self.frame
 		text = self.currentView()[0]
-		if pos is None or self._manualPage or f.layoutText != text or f.pageCount < 2:
+		if pos is None or pos < 0 or self._manualPage or f.layoutText != text or f.pageCount < 2:
 			return
 		loc = locateCaret(text, f.lines, pos)
 		if loc and loc[0] // f.perPage > self.pageIndex:
@@ -1307,11 +1403,13 @@ class Controller(wx.Frame):
 		self._manualPage = True
 		self._resume = None
 		self._refresh()
-		if self._reading or (self.voice.speaking() and not self._echoing):
-			# 正在念：從翻到的這一頁接著念
+		if self._reading or self._autoSpeaking or (self.voice.speaking() and not self._echoing):
+			# 正在念：從翻到的這一頁接著念，念到下一頁時照樣自動翻
 			text = self.currentView()[0]
 			off = self._pageStart(self.pageIndex)
 			self.voice.speak(text[off:], off)
+			self._manualPage = False
+			self.speakTimer.Start(100)
 
 	def cmd_next(self):
 		"""下一頁；最後一頁再往後就是原文的下一行。"""

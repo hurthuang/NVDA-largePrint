@@ -1,0 +1,202 @@
+# YouTube 字幕：滑鼠停在字幕上時，一次讀整塊字幕。
+# 自動產生的字幕每個詞是分開的元件，從文字範圍只拿得到一個詞；所以找播放器裡字幕的框
+# （class 有 caption-window），把裡面的字照順序接起來。在抓字的背景執行緒跑。
+
+import ctypes
+import ctypes.wintypes as wt
+import os
+
+import comtypes
+
+user32 = ctypes.WinDLL("user32")  # 自己一份：別的模組也設定同樣函式的參數型別
+user32.WindowFromPoint.argtypes = [wt.POINT]
+user32.WindowFromPoint.restype = wt.HWND
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
+user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+
+PLAYER = "html5-video-player"
+WINDOW = "caption-window ytp-caption-window"  # 外面那層 ytp-caption-window-container 不算
+BROWSERS = ("Chrome_WidgetWin", "MozillaWindowClass")
+NAME, RECT, TYPE, CLASS = 30005, 30001, 30003, 30012
+TEXT = 50020
+# 滑鼠下面是這些才算指著影片：群組、文字、窗格、自訂；按鈕、進度列、選單照平常讀
+VIDEO_TYPES = (50026, 50020, 50033, 50025)
+DESCENDANTS, ELEMENT = 4, 1
+MATCH_SUBSTRING = 2
+
+
+class Caption:
+	"""lines：每一行的字；rects：每一行的位置 [(左, 上, 寬, 高)]；rolling：自動產生、一個詞一個詞加上去的。"""
+
+	def __init__(self, lines, rects, rolling=False):
+		self.lines, self.rects, self.rolling = lines, rects, rolling
+
+	@property
+	def text(self):
+		return joinLines(self.lines)
+
+
+def _wide(c):
+	return ord(c) >= 0x2E80
+
+
+def joinLines(lines):
+	"""幾行接成一段：中文之間空一個全形，英文空一個半形；「-」開頭的是換人說話，另起一行。"""
+	out = ""
+	for line in lines:
+		line = " ".join(line.split(" ")).strip()
+		if not line:
+			continue
+		if not out:
+			out = line
+		elif line[0] in "-–—－":
+			out += "\n" + line
+		else:
+			out += ("　" if _wide(out[-1]) and _wide(line[0]) else " ") + line
+	return out
+
+
+def group(words):
+	"""[(字, 左, 上, 右, 下)]（照文件順序）→ (每行的字, 每行的位置)。同一個高度的算同一行。"""
+	lines, boxes = [], []
+	for text, left, top, right, bottom in words:
+		if not text or right <= left or bottom <= top:
+			continue
+		if boxes and abs(top - boxes[-1][1]) < (bottom - top) / 2:
+			b = boxes[-1]
+			lines[-1] += text
+			boxes[-1] = [min(b[0], left), min(b[1], top), max(b[2], right), max(b[3], bottom)]
+		else:
+			lines.append(text)
+			boxes.append([left, top, right, bottom])
+	keep = [i for i, s in enumerate(lines) if s.strip()]
+	return [lines[i] for i in keep], [(b[0], b[1], b[2] - b[0], b[3] - b[1]) for b in (boxes[i] for i in keep)]
+
+
+def bounds(rects):
+	return (min(r[0] for r in rects), min(r[1] for r in rects),
+		max(r[0] + r[2] for r in rects), max(r[1] + r[3] for r in rects))
+
+
+def pick(caps, x, y, following=False):
+	"""滑鼠指的是哪一塊字幕。following：已經在看字幕了，字幕高低變一點（一行變兩行、
+	控制列收起來）也算，不用重新對準。都不是就回 None。"""
+	best = None
+	for cap in caps:
+		left, top, right, bottom = bounds(cap.rects)
+		h = cap.rects[0][3]
+		gap = max(0, top - y, y - bottom)
+		if following:
+			if gap > 4 * h:
+				continue
+		elif gap > h // 2 or not left - 3 * h <= x <= right + 3 * h:
+			continue
+		if best is None or gap < best[0]:
+			best = gap, cap
+	return best and best[1]
+
+
+class Reader:
+	def __init__(self, uia, UIA, walker):
+		self.uia, self.UIA, self.walker = uia, UIA, walker
+		self._player = None
+		self.root = None  # 播放器在哪個視窗
+		self._following = False
+		self._area = None  # 最近的字幕在哪裡（左, 上, 右, 下）：兩句中間沒有字幕時，指到這裡也算
+		self._window = uia.CreatePropertyConditionEx(CLASS, WINDOW, MATCH_SUBSTRING)
+		self._text = uia.CreatePropertyCondition(TYPE, TEXT)
+		self._cache = uia.CreateCacheRequest()
+		for prop in (NAME, RECT, CLASS):
+			self._cache.AddProperty(prop)
+		self._cache.TreeFilter = uia.RawViewCondition
+
+	def _root(self, x, y):
+		hwnd = user32.WindowFromPoint(wt.POINT(x, y))
+		root = user32.GetAncestor(hwnd, 2) if hwnd else None
+		if not root:
+			return None
+		buf = ctypes.create_unicode_buffer(64)
+		user32.GetClassNameW(root, buf, 64)
+		return root if buf.value.startswith(BROWSERS) else None
+
+	def _playerAt(self, x, y):
+		"""滑鼠指著 YouTube 的影片（不是按鈕、進度列）就回播放器。"""
+		self.root = self._root(x, y)
+		if not self.root:
+			return None
+		el = self.uia.ElementFromPoint(self.UIA.tagPOINT(x, y))
+		if not el or el.CurrentControlType not in VIDEO_TYPES:
+			return None
+		for _i in range(6):
+			if PLAYER in (el.CurrentClassName or ""):
+				return el
+			el = self.walker.GetParentElement(el)
+			if not el:
+				return None
+		return None
+
+	def _captions(self):
+		out = []
+		found = self._player.FindAllBuildCache(DESCENDANTS, self._window, self._cache)
+		for i in range(found.Length):
+			win = found.GetElement(i)
+			words = win.FindAllBuildCache(DESCENDANTS, self._text, self._cache)
+			got = []
+			for j in range(words.Length):
+				w = words.GetElement(j)
+				r = w.CachedBoundingRectangle
+				got.append((w.CachedName or "", r.left, r.top, r.right, r.bottom))
+			lines, rects = group(got)
+			if lines:
+				out.append(Caption(lines, rects, "rollup" in (win.CachedClassName or "")))
+		return out
+
+	def _follow(self, x, y):
+		cap = pick(self._captions(), x, y, self._following)
+		if cap:
+			self._following = True
+			h = cap.rects[0][3]
+			b = bounds(cap.rects)
+			self._area = b[0] - 3 * h, b[1] - h, b[2] + 3 * h, b[3] + h
+		return cap
+
+	def at(self, x, y):
+		"""滑鼠剛停在這裡：(是不是指著影片, Caption 或 None, 是不是在字幕的位置)。"""
+		self._player, self._following = None, False
+		try:
+			self._player = self._playerAt(x, y)
+			if not self._player:
+				self._area = None
+				return False, None, False
+			a = self._area
+			self._following = bool(a and a[0] <= x <= a[2] and a[1] <= y <= a[3])
+			cap = self._follow(x, y)
+			return True, cap, self._following
+		except comtypes.COMError:
+			self._player = None
+			return False, None, False
+
+	def poll(self, x, y):
+		"""滑鼠還停在原地：現在的字幕。(影片還在不在滑鼠下面, Caption 或 None)。"""
+		if not self._player:
+			return False, None
+		try:
+			if self._root(x, y) != self.root and not self._ours(x, y):
+				self._player = None  # 換到別的視窗了
+				return False, None
+			r = self._player.CurrentBoundingRectangle
+			if not (r.left <= x < r.right and r.top <= y < r.bottom):
+				self._player = None  # 捲走了
+				return False, None
+			return True, self._follow(x, y)
+		except comtypes.COMError:
+			self._player = None  # 換網頁了
+			return False, None
+
+	@staticmethod
+	def _ours(x, y):
+		pid = wt.DWORD()
+		user32.GetWindowThreadProcessId(user32.WindowFromPoint(wt.POINT(x, y)), ctypes.byref(pid))
+		return pid.value == os.getpid()

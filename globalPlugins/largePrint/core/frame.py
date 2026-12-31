@@ -6,6 +6,7 @@
 #   _recentMouse()：最近在用滑鼠就傳回 (x, y)，不然 None
 #   composing()、focusSpan()、focusPoint()：輸入法組字中、焦點的上下範圍、焦點的位置（沒有就 False／None）
 #   gettext(s)：翻譯
+#   fixedLines()：可以沒有。內容要固定幾行高（0＝照內容）。
 #   mathPicture(內容, 字級, 顏色, 最寬, 最高)、mathWaiting()：可以沒有。內容是數學式時給畫好的圖，
 #     "wait"＝還在畫（畫好 host 會再叫一次 update）、None＝照文字顯示
 
@@ -317,6 +318,13 @@ class BigTextFrame(wx.Frame):
 		statusLineH = dc.GetTextExtent("國")[1]
 		maxH = geo.height * conf()["heightPercent"] // 100
 		perPage = max(1, (maxH - 2 * margin - statusLineH) // self.lineH)
+		# 一直加字的內容（自動產生的字幕）：固定幾行高，放不下就只留最後幾行，視窗才不會忽高忽低
+		# （「最多佔螢幕幾 %」放不下這幾行時，最多用到半個螢幕）
+		fixed = _host.fixedLines() if hasattr(_host, "fixedLines") else 0
+		if fixed:
+			room = (max(maxH, geo.height // 2) - 2 * margin - statusLineH) // self.lineH
+			fixed = perPage = max(1, min(fixed, room))
+			lines = lines[-fixed:]
 		pages = [lines[i : i + perPage] for i in range(0, len(lines), perPage)] or [[]]
 		self.pageCount = len(pages)
 		# 跟著語音自動翻頁時，用這次的斷行找念到的字在第幾頁
@@ -343,7 +351,7 @@ class BigTextFrame(wx.Frame):
 		# 狀態列一直留著：組字的注音、角色資訊一下有一下沒有時，視窗高度才不會跟著變
 		self.statusH = statusLineH
 		# 同一句各頁高度一樣，翻頁時視窗不跳
-		h = (pic.GetHeight() if pic else min(len(lines), perPage) * self.lineH) + 2 * margin + self.statusH
+		h = (pic.GetHeight() if pic else (fixed or min(len(lines), perPage)) * self.lineH) + 2 * margin + self.statusH
 		y = self._lastY = self._place(geo, h)
 		alpha = 255 * min(100, max(50, conf()["opacity"])) // 100
 		if alpha != self._alpha:

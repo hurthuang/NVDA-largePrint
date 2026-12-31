@@ -40,6 +40,18 @@ def _edited(old, new):
 	return a + b > 0 and 2 * (a + b) >= max(len(old), len(new))
 
 
+def startIn(view, text, row, caret):
+	"""念 text 時，它的第一個字在大字顯示的 view 的第幾個字（前面多念了視窗、輸入框的名稱就是負的）；
+	大字顯示的不是這些字是 None。row：游標那一行，大字顯示整段時只念這一行；caret：游標在 view 的位置。"""
+	if view and text.endswith(view):
+		return len(view) - len(text)
+	if row and caret is not None and text.endswith(row):
+		at = view.rfind(row, 0, caret + len(row))  # 同樣的字有好幾處：游標所在的那一處
+		if at >= 0 and caret <= at + len(row):
+			return at - (len(text) - len(row))
+	return None
+
+
 class AutoRead:
 	def __init__(self, mouseDelay=0.5):
 		self.mouseDelay = mouseDelay
@@ -132,6 +144,10 @@ class AutoRead:
 
 	def state(self):
 		return self._typed
+
+	def rowText(self):
+		"""游標那一行的字；焦點不在輸入框、文章是空字串。"""
+		return self._row[1].strip() if self._row else ""
 
 	def typedSince(self, state):
 		"""state() 之後看到有打字。"""

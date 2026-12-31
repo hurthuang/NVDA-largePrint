@@ -14,6 +14,7 @@ import time
 import comtypes
 import comtypes.client
 
+import captions
 import ia2
 import mathspeech
 import wordmath
@@ -117,6 +118,13 @@ def processName(pid):
 	return name
 
 
+def windowProcess(hwnd):
+	"""視窗所屬程式的檔名（小寫）。"""
+	pid = wt.DWORD()
+	ctypes.windll.user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+	return processName(pid.value)
+
+
 def _hasText(text):
 	"""除了內嵌物件的佔位字元（U+FFFC）、零寬字元、空白以外還有字。"""
 	if not text:
@@ -131,13 +139,16 @@ def _visible(text):
 
 class Result:
 	"""kind：grab（滑鼠抓字）、move（往前後一行）、end（已經是第一行／最後一行）、rects（只更新位置）、
-	caret（游標那一行）、cand（候選字：labels、index，rects 是候選字視窗）、candEnd（候選字收起來）。
+	caption（滑鼠停在影片上時，現在的字幕）、caret（游標那一行）、cand（候選字：labels、index，rects 是候選字視窗）、candEnd（候選字收起來）。
 	text：字；None＝那裡沒有字；KEEP＝在字的附近。rects：那一行在螢幕上的位置 [(左, 上, 寬, 高)]。"""
 
 	def __init__(self, kind, text=None, rects=(), x=None, y=None, origin=None):
 		self.kind, self.text, self.rects, self.x, self.y, self.origin = kind, text, list(rects), x, y, origin
 		self.row = None  # 自動朗讀用：游標那一行 (字, 在畫面上的高度)
 		self.name = ""  # 輸入框的名稱
+		self.player = False  # 滑鼠指著 YouTube 影片：之後要一直看字幕有沒有換
+		self.caption = None  # 是字幕：captions.Caption
+		self.root = None  # 影片在哪個視窗
 		self.math = None  # 是一個數學式：MathML（text 是念法）
 		self.caretRects = []  # 抓一段時：游標那一行的位置（大字視窗避開這一行就好，整段可能太高）
 
@@ -189,6 +200,13 @@ class Grabber:
 				return
 		self._add(("caret", unit))
 
+	def captions(self, x, y):
+		"""滑鼠還停在影片上：看字幕換了沒。有別的工作在等就下次再看。"""
+		with self._cond:
+			if self._jobs:
+				return
+		self._add(("captions", x, y))
+
 	def stop(self):
 		with self._cond:
 			self._stop = True
@@ -203,6 +221,7 @@ class Grabber:
 			self.UIA = UIA
 			self.uia = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
 			self.walker = self.uia.ControlViewWalker
+			self._captions = captions.Reader(self.uia, UIA, self.walker)
 			log.info("UI Automation ready")
 		except Exception:
 			# 打包版看不到錯誤輸出：一定要寫進記錄檔
@@ -776,6 +795,29 @@ class Grabber:
 		self._maths = self._maths[-7:] + [(cur, found)]
 
 	def _job_grab(self, x, y, unit):
+		player, cap, inArea = self._captions.at(x, y)
+		if cap:
+			res = self._captionResult("grab", x, y, cap)
+		elif inArea:
+			res = Result("grab", text=KEEP, x=x, y=y)  # 兩句中間，字幕剛好不見
+		else:
+			res = self._grabPoint(x, y, unit)
+		res.player, res.root = player, self._captions.root
+		return res
+
+	def _captionResult(self, kind, x, y, cap):
+		self.cur = ("cap", cap.rects)
+		res = Result(kind, text=cap.text, rects=cap.rects, x=x, y=y, origin="mouse")
+		res.caption = cap
+		return res
+
+	def _job_captions(self, x, y):
+		player, cap = self._captions.poll(x, y)
+		res = self._captionResult("caption", x, y, cap) if cap else Result("caption", x=x, y=y)
+		res.player, res.root = player, self._captions.root
+		return res
+
+	def _grabPoint(self, x, y, unit):
 		found = wordmath.atPoint(x, y)
 		if found is None or not found.rects:
 			return self._grabText(x, y, unit)
@@ -1233,7 +1275,7 @@ class Grabber:
 	# ---- 往前後一行 ----
 	def _job_move(self, delta, unit, origin):
 		cur = self.cur
-		if cur is None or cur[0] == "el":
+		if cur is None or cur[0] in ("el", "cap"):
 			return Result("end", origin=origin)
 		if cur[0] == "edit":
 			return self._editMove(delta, unit, origin)
@@ -1389,6 +1431,8 @@ class Grabber:
 		for c, found in self._maths:
 			if c is cur:
 				return Result("rects", rects=found.where())
+		if cur[0] == "cap":
+			return Result("rects", rects=cur[1])  # 看字幕換了沒的時候就更新了
 		if cur[0] == "edit":
 			return Result("rects", rects=editRects(cur[1], cur[2]))
 		if cur[0] == "ia2":
@@ -1458,7 +1502,7 @@ class Grabber:
 	def canMove(self):
 		"""目前這一行可以往前後移（文件裡的字；按鈕之類不行）。"""
 		cur = self.cur
-		return cur is not None and cur[0] != "el"
+		return cur is not None and cur[0] not in ("el", "cap")
 
 	def _editMove(self, delta, unit, origin):
 		_kind, hwnd, line = self.cur

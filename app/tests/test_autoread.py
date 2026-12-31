@@ -5,6 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import autoread  # noqa: E402
 from autoread import AutoRead, resumeAt, shortTitle  # noqa: E402
 
 
@@ -161,6 +162,27 @@ class Text(unittest.TestCase):
 		self.assertEqual(t[resumeAt(t, 9):], "我們去公園。然後回家")
 		self.assertEqual(resumeAt(t, 3), 0)
 		self.assertEqual(resumeAt("", 5), 0)
+
+
+class TestStartIn(unittest.TestCase):
+	def test_same(self):
+		self.assertEqual(autoread.startIn("甲乙丙", "甲乙丙", "", None), 0)
+
+	def test_title(self):
+		self.assertEqual(autoread.startIn("甲乙丙", "文件。甲乙丙", "", None), -3)
+
+	def test_row(self):
+		self.assertEqual(autoread.startIn("甲乙丙丁戊己", "丁戊己", "丁戊己", 4), 3)
+		self.assertEqual(autoread.startIn("甲乙丙丁戊己", "作文 丁戊己", "丁戊己", 6), 0)
+
+	def test_repeated_row(self):
+		self.assertEqual(autoread.startIn("甲乙甲乙甲乙", "甲乙", "甲乙", 1), 0)
+		self.assertEqual(autoread.startIn("甲乙甲乙甲乙丙", "甲乙", "甲乙", 3), 2)
+
+	def test_other(self):
+		self.assertIsNone(autoread.startIn("甲乙丙", "丁", "丁", 1))
+		self.assertIsNone(autoread.startIn("甲乙丙", "好的按鈕", "", None))
+		self.assertIsNone(autoread.startIn("", "好的", "", None))
 
 
 if __name__ == "__main__":
