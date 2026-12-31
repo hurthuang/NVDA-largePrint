@@ -38,6 +38,7 @@ user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 
 TAIL = "\ufffc\r\n \u3000\xa0"  # 一段結尾的換行、空白、圖示（佔位字元）
 UNIT_CHAR = 0
+UNIT_WORD = 2
 UNIT_LINE = 3
 UNIT_PARAGRAPH = 4
 TEXT_PATTERN = 10014
@@ -142,13 +143,14 @@ def _visible(text):
 
 class Result:
 	"""kind：grab（滑鼠抓字）、move（往前後一行）、end（已經是第一行／最後一行）、rects（只更新位置）、
-	caption（滑鼠停在影片上時，現在的字幕）、caret（游標那一行）、cand（候選字：labels、index，rects 是候選字視窗）、candEnd（候選字收起來）。
+	caption（滑鼠停在影片上時，現在的字幕）、caret（游標那一行）、placed（文字游標移好了）、cand（候選字：labels、index，rects 是候選字視窗）、candEnd（候選字收起來）。
 	text：字；None＝那裡沒有字；KEEP＝在字的附近。rects：那一行在螢幕上的位置 [(左, 上, 寬, 高)]。"""
 
 	def __init__(self, kind, text=None, rects=(), x=None, y=None, origin=None):
 		self.kind, self.text, self.rects, self.x, self.y, self.origin = kind, text, list(rects), x, y, origin
 		self.row = None  # 自動朗讀用：游標那一行 (字, 在畫面上的高度)
 		self.name = ""  # 輸入框的名稱
+		self.word = ""  # 游標所在的詞（wantWord）
 		self.player = False  # 滑鼠指著 YouTube 影片：之後要一直看字幕有沒有換
 		self.caption = None  # 是字幕：captions.Caption
 		self.root = None  # 影片在哪個視窗
@@ -174,6 +176,7 @@ class Grabber:
 		self._ia2Docs = {}  # LibreOffice 視窗 → 文件元件
 		self._ia2Last = None  # 上次游標所在的段落
 		self.wantRow = False  # 自動朗讀開著：多帶游標那一行（Result.row）和輸入框的名稱
+		self.wantWord = False  # 念游標所在的字開著：多帶游標所在的詞（Result.word）
 		self.wantPara = False  # 邊打邊念開著：游標那一行的結果多帶整段文字（Result.para）
 		self._thread = threading.Thread(target=self._run, name="largePrint-grab", daemon=True)
 		self._thread.start()
@@ -210,9 +213,9 @@ class Grabber:
 				return
 		self._add(("captions", x, y))
 
-	def placeCaret(self, cur, view, off):
-		"""把文字游標移到 cur 那一行（段）裡，大字的字 view 的第 off 個字前面。"""
-		self._add(("place", cur, view, off))
+	def placeCaret(self, cur, view, off, tell=False):
+		"""把文字游標移到 cur 那一行（段）裡，大字的字 view 的第 off 個字前面。tell：移好了送出 Result "placed"。"""
+		self._add(("place", cur, view, off, tell))
 
 	def stop(self):
 		with self._cond:
@@ -481,6 +484,13 @@ class Grabber:
 				row = caret.Clone()
 				row.ExpandToEnclosingUnit(UNIT_LINE)
 				res.caretRects = self._rects(row)
+			except comtypes.COMError:
+				pass
+		if self.wantWord:
+			try:
+				word = caret.Clone()
+				word.ExpandToEnclosingUnit(UNIT_WORD)
+				res.word = word.GetText(100) or ""
 			except comtypes.COMError:
 				pass
 		if self.wantRow:
@@ -1507,14 +1517,16 @@ class Grabber:
 			return False
 
 	# ---- 文字游標移到念到的地方 ----
-	def _job_place(self, cur, view, off):
+	def _job_place(self, cur, view, off, tell):
 		"""只在焦點就在那個輸入框或文件、而且沒有選取文字時移；做不到就不動。"""
+		done = False
 		if cur[0] == "edit":
-			self._placeEdit(cur[1], cur[2], view, off)
+			done = self._placeEdit(cur[1], cur[2], view, off)
 		elif cur[0] == "ia2":
-			self._placeIa2(cur, view, off)
+			done = self._placeIa2(cur, view, off)
 		elif cur[0] == "uia":
-			self._placeUia(cur[1], view, off)
+			done = self._placeUia(cur[1], view, off)
+		return Result("placed", view) if done and tell else None
 
 	def _placeEdit(self, hwnd, line, view, off):
 		sel = user32.SendMessageW(hwnd, EM_GETSEL, 0, 0)
@@ -1526,6 +1538,7 @@ class Grabber:
 			return
 		user32.SendMessageW(hwnd, EM_SETSEL, start + i, start + i)
 		user32.SendMessageW(hwnd, EM_SCROLLCARET, 0, 0)
+		return True
 
 	def _placeIa2(self, cur, view, off):
 		_kind, el, t, start, end = cur
@@ -1538,6 +1551,7 @@ class Grabber:
 		i = autoread.rawIndex(t.text(start, end) or "", view, off)
 		if i is not None:
 			t.setCaretOffset(start + i)
+			return True
 
 	def _ia2Selected(self, el):
 		"""LibreOffice 游標所在的段落有沒有選取文字。"""
@@ -1589,6 +1603,7 @@ class Grabber:
 			return
 		r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
 		r.Select()
+		return True
 
 	def canMove(self):
 		"""目前這一行可以往前後移（文件裡的字；按鈕之類不行）。"""

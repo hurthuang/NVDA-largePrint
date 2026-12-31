@@ -286,6 +286,10 @@ class SettingsDialog(wx.Dialog):
 		self.readDelay = h.addLabeledControl("滑鼠停多久才念(&W)：", wx.Choice, choices=labels)
 		self.readDelay.SetSelection(self.readDelays.index(c["autoReadMs"]))
 
+		h = page.group("移動游標")
+		self.caretChar = h.addItem(wx.CheckBox(h.parent, label="上下左右鍵只念游標所在的字（不念整行）(&A)"))
+		self.caretChar.SetValue(c["caretChar"])
+
 		h = page.group("邊打邊念")
 		self.echo = {}
 		for key, label in (
@@ -318,6 +322,8 @@ class SettingsDialog(wx.Dialog):
 		self.rate = h.addLabeledControl("語速（-10 最慢，0 正常，10 最快）(&Y)：", wx.SpinCtrl, min=-10, max=10, initial=c["rate"])
 		self.stopCaret = h.addItem(wx.CheckBox(h.parent, label="按 Ctrl 停止朗讀時，文字游標移到念到的地方(&M)"))
 		self.stopCaret.SetValue(c["stopCaret"])
+		self.endCaret = h.addItem(wx.CheckBox(h.parent, label="用 [ ] 換行、翻頁，念完時文字游標移到最後面(&K)"))
+		self.endCaret.SetValue(c["endCaret"])
 
 	def _generalPage(self, page, c):
 		h = page.group("啟動與更新")
@@ -598,9 +604,11 @@ class SettingsDialog(wx.Dialog):
 		c["voiceEnglish"] = self.voicesEn[self.voiceEn.GetSelection()]
 		c["rate"] = self.rate.GetValue()
 		c["stopCaret"] = self.stopCaret.GetValue()
+		c["endCaret"] = self.endCaret.GetValue()
 		for key, box in self.echo.items():
 			c[key] = box.GetValue()
 		c["autoRead"] = self.autoRead.GetValue()
+		c["caretChar"] = self.caretChar.GetValue()
 		c["autoReadMs"] = self.readDelays[self.readDelay.GetSelection()]
 		c["checkUpdates"] = self.checkUpdates.GetValue()
 		c["askAboutAddon"] = self.askAboutAddon.GetValue()

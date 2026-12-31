@@ -43,6 +43,7 @@ import magnifier  # noqa: E402
 import mathdraw  # noqa: E402
 from mathspeech import MathText  # noqa: E402
 import settingsdlg  # noqa: E402
+import charread  # noqa: E402
 import typeecho  # noqa: E402
 import updater  # noqa: E402
 import voice  # noqa: E402
@@ -84,6 +85,7 @@ DEFAULTS = {
 	"dimOutside": 0,  # 外框以外的地方調暗幾 %（閱讀尺）；0＝不調暗
 	"moveMouse": True,  # 鍵盤往前後一行、一路念下去時，滑鼠游標移到那一行
 	"stopCaret": True,  # 按 Ctrl 停止朗讀時，文字游標移到念到的地方
+	"endCaret": True,  # 用快速鍵換行、翻頁，自然念完時，文字游標移到最後面
 	"followCaret": True,  # 用鍵盤時大字跟著：打字時游標那一行、方向鍵／Tab 選到的項目
 	"magnifyComposition": True,  # 記事本、LINE 這類讀不到組字的：把組字那一塊畫面放大
 	"candVertical": True,  # 候選字直排（跟微軟注音的選字框一樣）；False＝橫排
@@ -93,6 +95,7 @@ DEFAULTS = {
 	"rate": 0,  # 語速 -10～10
 	"autoRead": False,  # 自動朗讀：滑鼠指到、鍵盤移到的念出來
 	"autoReadMs": 500,  # 滑鼠停多久才念（毫秒）
+	"caretChar": False,  # 按上下左右、Home、End 時念游標所在的字（上下鍵不念整行）
 	"echoChars": False,  # 邊打邊念：打好的字、單字
 	"echoSentences": False,  # 打完一句再念
 	"voiceEnglish": "",  # 念英文的語音；空的＝自動選英文語音，same＝跟中文同一個
@@ -240,7 +243,7 @@ CAPTION_POLL = 0.2  # 滑鼠停在影片上時，多久看一次字幕
 CAPTION_KEEP = 5  # 沒有字幕多久才收起上一句
 ECHO_POLL = 0.06  # 邊打邊念開著時讀得勤一點，聲音才跟得上
 # 邊打邊念要知道剛剛按了什麼（只看這幾個鍵有沒有按過，不攔截、不記錄打的字）
-VK_ENTER, VK_CONTROL = 0x0D, 0x11
+VK_ENTER, VK_CONTROL, VK_MENU = 0x0D, 0x11, 0x12
 CTRL_KEYS = (0x11, 0xA2, 0xA3)
 ERASE_KEYS = (0x08, 0x2E)
 NAV_KEYS = (0x01, 0x02, 0x09, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28)  # 滑鼠、Tab、翻頁、Home／End、方向鍵
@@ -334,7 +337,14 @@ class Controller(wx.Frame):
 		self._mathRects = None  # 目前這個數學式的位置：畫好之後放外框
 		self._ctrlDown = False
 		self._ctrlStopped = False  # 這次按下 Ctrl 時停掉了 Ctrl+Alt+S 的朗讀
+		self.chars = charread.CharRead()
+		self._lineKeyAt = -9.0  # 上次按鍵移到別行、要念整行的時間：念游標所在的字開著時，方向鍵不算
 		self._keySpeech = False  # 自動朗讀現在念的，是用快速鍵換行、翻頁的（不是滑鼠、方向鍵移到的）
+		self._endText = ""  # 用快速鍵換行、翻頁，正在念的那一則：自然念完時文字游標移到最後面
+		self._modAt = -9.0  # 上次看到按著 Ctrl、Alt 的時間（那是快速鍵自己的按鍵）
+		self._quietCaret = False  # 下一個讀到的文字游標是程式移的：大字不換
+		self._ended = ""  # 念完、文字游標移到最後面的那一則：Ctrl+Alt+S 從下一則念
+		self._fromEnd = False  # 正在找 _ended 的下一則
 		self._stopKind = ""  # 按下 Ctrl 時停掉的是哪一種（同 _paused），放開時才算數
 		self._stopPlace = None  # 按下 Ctrl 停在哪裡：(grabber.cur, 那一則的字, 第幾個字)，放開時移文字游標
 		self._resume = None  # 再念時從哪裡開始（停下來的那一小句、文字游標）：(那一則的字, 第幾個字)
@@ -633,16 +643,26 @@ class Controller(wx.Frame):
 			self._inputTick = tick
 			if pos == self._lastPos:
 				self._inputAt = now  # 滑鼠沒動卻有輸入：按鍵、點一下或滾輪
+				if any(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000 for vk in (VK_CONTROL, VK_MENU)):
+					self._modAt = now
+				elif now - self._modAt > 0.4:
+					self._endText = ""  # 念到一半去打字、按方向鍵、點滑鼠：念完不移游標
 		self._watchCtrl()
 		echoOn = self.echoOn()
 		autoOn = self._autoRead(now)
-		if echoOn or autoOn:
+		charOn = self.settings["caretChar"] and self.voice.ok
+		if echoOn or autoOn or charOn:
 			self._watchKeys(now)
+		if charOn:
+			char = self.chars.due(now)
+			if char and not nvdaRunning():
+				self._sayEcho("caret", char)
+		self.grabber.wantWord = charOn
 		self.grabber.wantPara = echoOn
 		self.grabber.wantRow = autoOn
-		follow = self.settings["followCaret"] or echoOn or autoOn
+		follow = self.settings["followCaret"] or echoOn or autoOn or charOn
 		if (follow and now - self._inputAt < CARET_WINDOW
-				and now - self._caretPolledAt >= (ECHO_POLL if echoOn else CARET_POLL)):
+				and now - self._caretPolledAt >= (ECHO_POLL if echoOn or charOn else CARET_POLL)):
 			self._caretPolledAt = now
 			self.grabber.caret(self._unit())
 		if self.settings["echoIme"]:
@@ -746,6 +766,7 @@ class Controller(wx.Frame):
 			self.auto.blank()
 			return
 		self._hideAt = None
+		self._ended = ""
 		# 滑鼠沒動、只是畫面變了重新抓的不念；動了滑鼠之後又按 Tab、方向鍵的，以鍵盤為準
 		if self._autoOn and self._movedAt != self._autoMovedAt and self._movedAt > self._moveKeyAt:
 			self._autoMovedAt = self._movedAt
@@ -785,15 +806,18 @@ class Controller(wx.Frame):
 			self._lastPos = self._probed = cursorPos()
 			self._movedAt = self._autoMovedAt = time.monotonic()  # 程式移的，不是使用者指的：自動朗讀不念
 		if self._reading:
+			self._fromEnd = False
 			self.voice.speak(self.currentView()[0], 0)
 		elif self._autoOn:
 			self._sayAuto(text)  # 用快速鍵換行
-			self._keySpeech = True
+			self._byKey()
 
 	def _result_end(self, res):
 		self._waitMove = False
 		if self._reading:
 			self._stopReading()  # 念到最後了
+			if self._fromEnd:
+				wx.Bell()  # 一按就已經在最後：沒有可以念的
 		else:
 			wx.Bell()
 
@@ -803,9 +827,11 @@ class Controller(wx.Frame):
 				return  # 說的是之前那一行，已經換新的了
 			# 原本那一行捲走了：外框收起來；滑鼠下面現在是別的字，重新抓（一路念下去時不打斷）
 			self.highlight.hide()
+			if self._mode == "caret":
+				return  # 跟著文字游標：那一行還在，只是被別的視窗蓋住、捲出畫面，還可以往前後換行
 			self.grabber.cur = None
-			if not self._reading and self._mode != "caret":
-				self._probed = None  # 打字時不改抓滑鼠下面的字
+			if not self._reading:
+				self._probed = None
 			return
 		if self.frame.IsShown():
 			self._showHighlight(res.rects)
@@ -814,6 +840,7 @@ class Controller(wx.Frame):
 
 	def _result_caret(self, res):
 		"""用鍵盤時：游標那一行（或游標位置）、焦點換了，而且剛剛有按鍵，就換成顯示游標那一行或焦點的名稱。"""
+		quiet, self._quietCaret = self._quietCaret, False
 		if res.key is None:
 			return  # 焦點不在輸入框（或是密碼欄）
 		self._caretResAt = time.monotonic()
@@ -821,8 +848,12 @@ class Controller(wx.Frame):
 			self._typeEcho(res)
 		if self._autoOn:
 			self._autoCaret(res)
+		if self.settings["caretChar"]:
+			self._charCaret(res)
 		changed = res.key != self._caretKey
 		self._caretKey = res.key
+		if quiet:
+			return
 		if not changed or not self.settings["followCaret"] or time.monotonic() - self._inputAt > CARET_WINDOW:
 			return
 		if self.locked:
@@ -1052,16 +1083,22 @@ class Controller(wx.Frame):
 		off = self._pageStart(self.pageIndex)
 		if self._resume and self._resume[0] == text and any(c.isalnum() for c in text[self._resume[1]:]):
 			off = self._resume[1]
-		self._resume, self._paused = None, ""
+		elif self._ended == text and self.browseIndex is None and self.grabber.canMove():
+			off = None  # 這一則剛念完，文字游標在最後面：從下一則念
+		self._resume, self._paused, self._ended, self._endText = None, "", "", ""
 		self._reading = True
 		self._autoSpeaking = False
 		self.auto.cancel()
-		self._waitMove = False
+		self._waitMove = self._fromEnd = off is None
 		self._manualPage = False
-		self.voice.speak(text[off:], off)
+		if off is None:
+			self.grabber.move(1, self._unit(), origin="read")
+		else:
+			self.voice.speak(text[off:], off)
 		self.speakTimer.Start(100)
 
 	def _stopReading(self):
+		self._endText = ""
 		if self._reading and self.history:
 			pos = self.voice.position()
 			text = self.currentView()[0]
@@ -1076,6 +1113,7 @@ class Controller(wx.Frame):
 		ctrl = bool(ctypes.windll.user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
 		if ctrl and not self._ctrlDown:
 			self._ctrlStopped = self._reading
+			self._quietCaret = False
 			self._stopPlace, self._stopKind = self._placeOf(), ""
 			if self._reading:
 				self._stopKind = "read"
@@ -1086,6 +1124,7 @@ class Controller(wx.Frame):
 					if pos is not None:
 						self._stopKind, self._resume = "auto", (text, autoread.stopAt(text, pos))
 				self._stopAuto()
+			self._endText = ""
 			if self._stopKind:
 				self._otherKeys()  # 之前按過的不算
 		elif self._stopKind:
@@ -1098,6 +1137,28 @@ class Controller(wx.Frame):
 					self._keyAt["nav"] = time.monotonic()  # 游標是移過去的，不是打字：邊打邊念不念
 					self.grabber.placeCaret(*place)
 		self._ctrlDown = ctrl
+
+	def _byKey(self):
+		"""剛開始念用快速鍵換行、翻頁換到的字。"""
+		self._keySpeech = True
+		self._endText = self.currentView()[0]
+		self._modAt = time.monotonic()
+
+	def _spoken(self):
+		"""用快速鍵換行、翻頁的字自然念完了：文字游標移到最後面，可以接著寫。"""
+		text, self._endText = self._endText, ""
+		if not (text and self.settings["endCaret"]) or isinstance(text, MathText):
+			return
+		if self.browseIndex is None and self.history and self.currentView()[0] == text and self.grabber.canMove():
+			self._keyAt["nav"] = time.monotonic()
+			self.grabber.placeCaret(self.grabber.cur, text, len(text), True)
+
+	def _result_placed(self, res):
+		if self.history and self.currentView()[0] == res.text:
+			self._ended = res.text
+		self._keyAt["nav"] = time.monotonic()
+		self._quietCaret = True  # 一行的最後面也是下一行的最前面：大字留在剛念完的這一行
+		self.grabber.caret(self._unit())
 
 	def _placeOf(self):
 		"""剛按下 Ctrl：Ctrl+Alt+S、Ctrl+Alt+[ ] 念到哪裡（那一小句的開頭）；不用移游標是 None。"""
@@ -1153,9 +1214,16 @@ class Controller(wx.Frame):
 			self.auto.focus(res.key, self._clean(res.text), now, active, self._moveKeyAt)
 		elif res.row is not None and now - self._candSeenAt > KEY_RECENT:  # 選字的方向鍵不算
 			before = self.auto.state()
-			self.auto.row(res.key[0], res.speech if res.math else self._clean(res.row[0]), res.row[1], now, self._moveKeyAt, res.name, active)
+			self.auto.row(res.key[0], res.speech if res.math else self._clean(res.row[0]), res.row[1], now, self._lineKeyAt, res.name, active)
 			if self._autoSpeaking and self.auto.typedSince(before):
 				self._stopAuto()  # 開始打字：只有邊打邊念
+
+	def _charCaret(self, res):
+		"""按方向鍵移了游標：念游標所在的字。選字時不念。"""
+		now = time.monotonic()
+		self.chars.caret(res.key, res.text or "", res.caret, now, res.word, res.math, getattr(res, "speech", ""))
+		if now - self._candSeenAt < KEY_RECENT:
+			self.chars.cancel()
 
 	def _result_switch(self, res):
 		"""Alt+Tab 選到的視窗。"""
@@ -1165,7 +1233,7 @@ class Controller(wx.Frame):
 	def _sayAuto(self, text):
 		self._stopEcho()
 		self._keySpeech = False
-		self._paused = ""
+		self._paused = self._endText = ""
 		self._autoSpeaking = True
 		view = self.currentView()[0]
 		if isinstance(view, MathText) and text.endswith(view):
@@ -1179,6 +1247,7 @@ class Controller(wx.Frame):
 			self.speakTimer.Start(100)  # 好幾頁的字：大字跟著翻頁
 
 	def _stopAuto(self):
+		self._endText = ""
 		self.auto.cancel()
 		if self._autoSpeaking:
 			self._autoSpeaking = False
@@ -1226,6 +1295,12 @@ class Controller(wx.Frame):
 			self._keyAt["nav"] = now
 			if max(nav) > 2:  # 1、2 是滑鼠按鍵
 				self._moveKeyAt = now
+				keys = [vk for vk in nav if vk in charread.KEYS]
+				if keys and self.settings["caretChar"]:
+					down = ctypes.windll.user32.GetAsyncKeyState
+					self.chars.pressed(now, keys, bool(down(VK_CONTROL) & 0x8000), bool(down(VK_SHIFT) & 0x8000))
+				else:
+					self._lineKeyAt = now
 		if self.settings["echoComposition"]:
 			for vk, tone in TONE_KEYS.items():
 				if vk != VK_SPACE and pressed(vk):
@@ -1325,6 +1400,7 @@ class Controller(wx.Frame):
 		self._echoPending = ""
 		self._echoTone = None
 		self._autoSpeaking = False
+		self._endText = ""
 		self.auto.typed()
 		self._echoing = True
 		self._echoKind = kind
@@ -1389,6 +1465,11 @@ class Controller(wx.Frame):
 		"""念／不念英文字母（存進設定）。"""
 		self._toggleEcho("echoLetters", "念英文字母", "不念英文字母")
 
+	def cmd_caretChar(self):
+		"""上下左右鍵念游標所在的字：開／關（存進設定）。"""
+		self.chars.reset()
+		self._toggleEcho("caretChar", "方向鍵念字：開", "方向鍵念字：關")
+
 	def _toggleEcho(self, key, on, off):
 		c = self.settings
 		c[key] = not c[key]
@@ -1406,6 +1487,7 @@ class Controller(wx.Frame):
 		if self.voice.done():
 			if not self._reading:
 				self.speakTimer.Stop()
+				self._spoken()
 			elif not self._waitMove:
 				# 這一行念完了：接著念下一行（抓不到下一行就停）
 				if self.browseIndex is None and self.grabber.canMove():
@@ -1444,7 +1526,7 @@ class Controller(wx.Frame):
 	# ---- 翻頁、往前後一行 ----
 	def _turned(self):
 		self._manualPage = True
-		self._resume, self._paused = None, ""
+		self._resume, self._paused, self._ended, self._endText = None, "", "", ""
 		self._refresh()
 		if self._reading or self._autoOn or (self.voice.speaking() and not self._echoing):
 			# 正在念、自動朗讀開著（停下來之後再按也一樣）：從翻到的這一頁念，念到下一頁時照樣自動翻
@@ -1456,6 +1538,8 @@ class Controller(wx.Frame):
 			self.voice.speak(text[off:], off)
 			self._manualPage = False
 			self._keySpeech = True
+			if not self._reading:
+				self._byKey()
 			self.speakTimer.Start(100)
 
 	def _continue(self):
@@ -1472,7 +1556,8 @@ class Controller(wx.Frame):
 			return False
 		self._stopEcho()
 		self.auto.cancel()
-		self._autoSpeaking = self._keySpeech = True
+		self._autoSpeaking = True
+		self._byKey()
 		self._manualPage = False
 		self.voice.speak(text[off:], off)
 		self.speakTimer.Start(100)

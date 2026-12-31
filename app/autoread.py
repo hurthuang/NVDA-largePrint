@@ -45,12 +45,14 @@ def rawIndex(raw, view, off):
 	if len(seen(raw)) != len(seen(view)):
 		return None
 	k = len(seen(view[:off]))
+	end = 0
 	for i, c in enumerate(raw):
 		if seen(c):
 			if k == 0:
 				return i
 			k -= 1
-	return len(raw)
+			end = i + 1
+	return end  # 最後面：換行字元的前面，不然會跑到下一段
 
 
 def _edited(old, new):

@@ -210,7 +210,7 @@ class TestRawIndex(unittest.TestCase):
 		self.assertEqual(autoread.rawIndex("\u3000甲乙", "甲乙", 0), 1)
 
 	def test_end(self):
-		self.assertEqual(autoread.rawIndex("甲乙\r", "甲乙", 2), 3)
+		self.assertEqual(autoread.rawIndex("甲乙\r", "甲乙", 2), 2)
 
 	def test_different_text(self):
 		self.assertIsNone(autoread.rawIndex("甲乙丙丁", "甲乙", 1))
