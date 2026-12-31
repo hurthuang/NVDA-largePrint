@@ -63,6 +63,8 @@ def main():
 	for d in (DIST, BUILD):
 		shutil.rmtree(d, ignore_errors=True)
 	os.makedirs(BUILD)
+	if not os.path.exists(os.path.join(HERE, "math", "draw.html")):
+		sys.exit("沒有 app\\math：先執行 getmath.py")
 	icon = os.path.join(BUILD, "LargePrint.ico")
 	makeIcon(icon)
 	sep = os.pathsep
@@ -79,6 +81,9 @@ def main():
 		"--add-data", f"{wxCatalog()}{sep}wx/locale/zh_TW/LC_MESSAGES",
 		# comtypes 執行時才產生的 UIA、SAPI 包裝，先產生好一起帶著
 		"--collect-submodules", "comtypes.gen",
+		# 數學式：MathJax、MathCAT（getmath.py 準備的）
+		"--add-data", f"{os.path.join(HERE, 'math')}{sep}math",
+		"--hidden-import", "wx.html2",
 		"--hidden-import", "core.frame", "--hidden-import", "core.settingsui",
 		os.path.join(HERE, "largeprint_app.py"),
 	]

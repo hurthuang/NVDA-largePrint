@@ -9,6 +9,8 @@ from xml.sax.saxutils import escape, quoteattr
 
 import comtypes.client
 
+from mathspeech import MathText
+
 log = logging.getLogger("largePrint.app")
 
 SVSF_ASYNC = 1
@@ -168,6 +170,12 @@ class Voice:
 		self.base = base
 		self._text, self._at, self._mouth, self._quiet = text, time.monotonic(), False, 0
 		self._streams, self._mouthStream = {}, 0
+		if isinstance(text, MathText):
+			# 數學式：全部用同一個語音念，x、y 不換成英文語音（一直換會斷斷續續）
+			self._where = None
+			self._v.Voice = self._main
+			self._v.Speak(str(text), SVSF_ASYNC | SVSF_PURGE | SVSF_IS_NOT_XML)
+			return
 		if self._split:
 			self._where = None
 			self._speakParts(text)

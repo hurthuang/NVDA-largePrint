@@ -40,6 +40,8 @@ import ime
 import hotkeys  # noqa: E402
 import highlight  # noqa: E402
 import magnifier  # noqa: E402
+import mathdraw  # noqa: E402
+from mathspeech import MathText  # noqa: E402
 import settingsdlg  # noqa: E402
 import typeecho  # noqa: E402
 import updater  # noqa: E402
@@ -286,6 +288,7 @@ class Controller(wx.Frame):
 		self._candSaved = None
 		self._candText = None
 		coreFrame.setHost(self)
+		self.painter = mathdraw.Painter(self._mathDrawn)
 		self.frame = coreFrame.BigTextFrame(self, APP_NAME)
 		self.highlight = highlight.Highlight(self._highlightOptions, self._frameHwnd)
 		self.magnifier = magnifier.Magnifier(self._overlayHwnds)
@@ -316,6 +319,8 @@ class Controller(wx.Frame):
 		self.auto = autoread.AutoRead(self.settings["autoReadMs"] / 1000)
 		self._autoOn = self._autoSpeaking = False  # _autoSpeaking：現在念的是自動朗讀的
 		self._moveKeyAt = -9.0  # 上次按方向鍵、Tab、翻頁鍵的時間（不含滑鼠）
+		self._mathWaiting = False
+		self._mathRects = None  # 目前這個數學式的位置：畫好之後放外框
 		self._ctrlDown = False
 		self._ctrlStopped = False  # 這次按下 Ctrl 時停掉了 Ctrl+Alt+S 的朗讀
 		self._resume = None  # 朗讀停在哪裡：(那一則的字, 第幾個字)
@@ -373,6 +378,32 @@ class Controller(wx.Frame):
 		text = self.history[self.browseIndex]
 		label = _("item {index}/{count}").format(index=self.browseIndex + 1, count=len(self.history))
 		return text, "　".join(s for s in (mode, label) if s), "", None
+
+	def mathPicture(self, text, px, colour, maxW, maxH):
+		"""text 是數學式：畫好的圖；還在畫是 "wait"；不是數學式、畫不出來是 None（顯示文字）。"""
+		if not isinstance(text, MathText):
+			return None
+		return self.painter.picture(text.mathml, px, colour, maxW, maxH, self.settings["bold"])
+
+	def _mathDrawn(self):
+		if self.active and self.history and isinstance(self.currentView()[0], MathText):
+			if self.frame.IsShown() or self._mathWaiting:
+				self._mathWaiting = False
+				self._refresh()
+				if self._mathRects is not None and self.frame.IsShown():
+					self._showHighlight(self._mathRects)
+
+	def mathWaiting(self):
+		"""大字視窗還沒打開就在等數學式畫好：畫好再打開。"""
+		self._mathWaiting = True
+
+	def _textOf(self, res):
+		"""抓到的字；是數學式就是 MathText。"""
+		if res.math:
+			self._mathRects = res.rects
+			return MathText(getattr(res, "speech", None) or res.text, res.math)
+		self._mathRects = None
+		return self._clean(res.text)
 
 	def _recentMouse(self):
 		if self._mode == "caret" and self._caretRects and not self._dodge:
@@ -612,7 +643,7 @@ class Controller(wx.Frame):
 			return  # 鎖住前送出去、鎖住後才回來的
 		if res.text is grab.KEEP:
 			return  # 行和行之間、字的旁邊：大字維持原本的
-		text = self._clean(res.text)
+		text = self._textOf(res)
 		if not text:
 			# 沒有字的地方：滑鼠還停在這裡的話，停滿 hideMs 就收起大字
 			hideMs = self.settings["hideMs"]
@@ -644,7 +675,7 @@ class Controller(wx.Frame):
 	def _result_move(self, res):
 		"""鍵盤往前後一行、一路念下去的下一行。"""
 		self._waitMove = False
-		text = self._clean(res.text)
+		text = self._textOf(res)
 		if not text:
 			return
 		self._hideAt = None
@@ -703,6 +734,8 @@ class Controller(wx.Frame):
 			text, off = self._clean(res.text), None  # 按鈕、清單項目這類：只有名稱，沒有游標
 			if not text:
 				return
+		elif res.math:
+			text, off = self._textOf(res), None  # 游標在數學式裡：顯示整個數學式
 		else:
 			text, off = self._cleanCaret(res.text, res.caret)
 		if self._reading:
@@ -986,7 +1019,7 @@ class Controller(wx.Frame):
 			self.auto.focus(res.key, self._clean(res.text), now, active, self._moveKeyAt)
 		elif res.row is not None and now - self._candSeenAt > KEY_RECENT:  # 選字的方向鍵不算
 			before = self.auto.state()
-			self.auto.row(res.key[0], self._clean(res.row[0]), res.row[1], now, self._moveKeyAt, res.name, active)
+			self.auto.row(res.key[0], res.speech if res.math else self._clean(res.row[0]), res.row[1], now, self._moveKeyAt, res.name, active)
 			if self._autoSpeaking and self.auto.typedSince(before):
 				self._stopAuto()  # 開始打字：只有邊打邊念
 
@@ -998,6 +1031,9 @@ class Controller(wx.Frame):
 	def _sayAuto(self, text):
 		self._stopEcho()
 		self._autoSpeaking = True
+		view = self.currentView()[0]
+		if isinstance(view, MathText) and text.endswith(view):
+			text = MathText(text, view.mathml)
 		self.voice.speak(text)
 		if self.history and text == self.currentView()[0]:
 			self._manualPage = False
@@ -1317,7 +1353,16 @@ class Controller(wx.Frame):
 	def _resize(self, factor):
 		c = self.settings
 		lo, hi = LIMITS["fontSize"]
-		c["fontSize"] = min(hi, max(lo, round(c["fontSize"] * factor)))
+		size = c["fontSize"]
+		fit = getattr(self.frame.pic, "fit", 1) if self.frame.IsShown() else 1
+		if fit < 1:
+			# 數學式已經放到螢幕放得下的最大：再放大也不會變，字級不要一直加上去；
+			# 縮小從看到的大小開始算，按一次就看得到變小
+			if factor > 1:
+				wx.Bell()
+				return
+			size *= fit
+		c["fontSize"] = min(hi, max(lo, round(size * factor)))
 		saveSettings(c)
 		self._settingsMtime = self._mtime()
 		self.pageIndex = 0
@@ -1640,6 +1685,7 @@ class Controller(wx.Frame):
 		self.frame.Destroy()
 		self.highlight.Destroy()
 		self.magnifier.destroy()
+		self.painter.close()
 		zhuyin.unloadFont()
 		self.Destroy()
 

@@ -6,6 +6,8 @@
 #   _recentMouse()：最近在用滑鼠就傳回 (x, y)，不然 None
 #   composing()、focusSpan()、focusPoint()：輸入法組字中、焦點的上下範圍、焦點的位置（沒有就 False／None）
 #   gettext(s)：翻譯
+#   mathPicture(內容, 字級, 顏色, 最寬, 最高)、mathWaiting()：可以沒有。內容是數學式時給畫好的圖，
+#     "wait"＝還在畫（畫好 host 會再叫一次 update）、None＝照文字顯示
 
 import ctypes
 import logging
@@ -47,6 +49,10 @@ def _(s):
 	return _host.gettext(s) if _host else s
 
 
+# 數學式的圖：最大的邊界、最多佔螢幕高度的幾 %、狀態列最大的字高
+PIC_MARGIN = 24
+PIC_HEIGHT = 70
+PIC_STATUS = 48
 DEFAULT_FACE = "Microsoft JhengHei"
 
 GWL_EXSTYLE = -20
@@ -149,6 +155,7 @@ class BigTextFrame(wx.Frame):
 		self.statusPx = 16
 		self.lineH = 0
 		self.margin = 8
+		self.pic = None  # 數學式的圖：有的話不畫字
 		self.statusH = 0
 		self.fontPx = 0
 		self.charPx = 0
@@ -247,6 +254,18 @@ class BigTextFrame(wx.Frame):
 		self.margin = margin = max(8, size // 8)
 		self.charPx = size * conf()["charSpacing"] // 100
 		dc = wx.ScreenDC()
+		pic = None
+		if hasattr(_host, "mathPicture"):
+			# 最大的寬、高跟字級無關（不然放大時空間變少，圖反而縮小）。高度跟文字一樣：
+			# 一行放不下「最多佔螢幕幾 %」時照樣放大，只是不超過螢幕的七成
+			fg = "#%02x%02x%02x" % tuple(colors()[1].Get()[:3])
+			pic = _host.mathPicture(text, size, fg, geo.width - 2 * PIC_MARGIN, geo.height * PIC_HEIGHT // 100)
+			if isinstance(pic, str):
+				_host.mathWaiting()
+				return  # 先維持原本的畫面
+		self.pic = pic
+		if pic:
+			self.margin = margin = min(margin, PIC_MARGIN)
 		dc.SetFont(makeFont(size, main=True))
 		setCharSpacing(dc, self.charPx)
 		self.textH = dc.GetTextExtent("國")[1]
@@ -291,8 +310,8 @@ class BigTextFrame(wx.Frame):
 				text = text[:offset] + sep.join(labels[start:end])
 				s0 = offset + len(sep.join(labels[start:si])) + (1 if si > start else 0)
 				selSpan = (s0, s0 + len(labels[si]))
-		lines = wrapText(dc, text, geo.width - 2 * margin, keepSpaces=caret is not None)
-		self.statusPx = max(16, size // 3)
+		lines = [""] if pic else wrapText(dc, text, geo.width - 2 * margin, keepSpaces=caret is not None)
+		self.statusPx = max(16, min(size // 3, PIC_STATUS) if pic else size // 3)
 		dc.SetFont(makeFont(self.statusPx))
 		setCharSpacing(dc, 0)  # 狀態列不加字距
 		statusLineH = dc.GetTextExtent("國")[1]
@@ -324,7 +343,7 @@ class BigTextFrame(wx.Frame):
 		# 狀態列一直留著：組字的注音、角色資訊一下有一下沒有時，視窗高度才不會跟著變
 		self.statusH = statusLineH
 		# 同一句各頁高度一樣，翻頁時視窗不跳
-		h = min(len(lines), perPage) * self.lineH + 2 * margin + self.statusH
+		h = (pic.GetHeight() if pic else min(len(lines), perPage) * self.lineH) + 2 * margin + self.statusH
 		y = self._lastY = self._place(geo, h)
 		alpha = 255 * min(100, max(50, conf()["opacity"])) // 100
 		if alpha != self._alpha:
@@ -417,6 +436,9 @@ class BigTextFrame(wx.Frame):
 						info = info[:-1]
 					info += "…"
 				dc.DrawText(info, m, m // 2)
+		if self.pic:
+			dc.DrawBitmap(self.pic, m, m + self.statusH, True)
+			return
 		dc.SetFont(makeFont(round(self.fontPx * scale), main=True))
 		setCharSpacing(dc, self.charPx)
 		dc.SetTextForeground(fg)

@@ -15,6 +15,8 @@ import comtypes
 import comtypes.client
 
 import ia2
+import mathspeech
+import wordmath
 
 log = logging.getLogger("largePrint.app")
 
@@ -136,6 +138,7 @@ class Result:
 		self.kind, self.text, self.rects, self.x, self.y, self.origin = kind, text, list(rects), x, y, origin
 		self.row = None  # 自動朗讀用：游標那一行 (字, 在畫面上的高度)
 		self.name = ""  # 輸入框的名稱
+		self.math = None  # 是一個數學式：MathML（text 是念法）
 		self.caretRects = []  # 抓一段時：游標那一行的位置（大字視窗避開這一行就好，整段可能太高）
 
 
@@ -152,6 +155,8 @@ class Grabber:
 		# ("uia", range, host, unit)、("edit", hwnd, 第幾行)、("ia2", 段落元件, IAccessibleText, 開頭, 結尾)（LibreOffice）
 		# 或 ("el", 元件, 字)（按鈕之類，不能往下一行）
 		self.cur = None
+		self._maths = []  # 最近的數學式 [(當時的 cur, wordmath.Found)]：外框照整個數學式的位置
+		self._mathAt = (None, None)  # 游標那一行有沒有數學式：(Result.key, Found)，沒變就不重問 Word
 		self._ia2Docs = {}  # LibreOffice 視窗 → 文件元件
 		self._ia2Last = None  # 上次游標所在的段落
 		self.wantRow = False  # 自動朗讀開著：多帶游標那一行（Result.row）和輸入框的名稱
@@ -351,7 +356,21 @@ class Grabber:
 		"""焦點所在的輸入框裡，游標那一行。
 		Result.caret：游標在這一行的第幾個字；Result.key：比較有沒有變（哪個輸入框、這一行的字、游標位置）；
 		Result.cur：要跟著這一行時放進 self.cur（往前後一行、外框用）。不是輸入框、密碼欄：text 是 None。"""
-		return self._caretOf(self.uia.GetFocusedElement(), unit)
+		res = self._caretOf(self.uia.GetFocusedElement(), unit)
+		if res.caret is None or res.key is None:
+			return res
+		if res.key != self._mathAt[0]:
+			found = wordmath.atCaret()
+			self._mathAt = res.key, found
+			if found is not None and found.rects:
+				self._rememberMath(res.cur, found)
+		found = self._mathAt[1]
+		if found is not None:
+			# text 照原本的（邊打邊念、比較有沒有變要用），念法另外放
+			res.math, res.speech = found.mathml, mathspeech.speech(found.mathml) or "數學式"
+			if found.rects:
+				res.rects, res.caretRects = found.rects, []
+		return res
 
 	def _caretOf(self, el, unit):
 		res = Result("caret", origin="caret")
@@ -746,7 +765,33 @@ class Grabber:
 		return res
 
 	# ---- 滑鼠抓字 ----
+	def _useMath(self, res, found):
+		"""res 換成這個數學式：念法、MathML、整個數學式的位置。"""
+		res.math = found.mathml
+		res.text = mathspeech.speech(found.mathml) or "數學式"
+		res.rects = found.rects
+		return res
+
+	def _rememberMath(self, cur, found):
+		self._maths = self._maths[-7:] + [(cur, found)]
+
 	def _job_grab(self, x, y, unit):
+		found = wordmath.atPoint(x, y)
+		if found is None or not found.rects:
+			return self._grabText(x, y, unit)
+		# 數學式：照原本的方式抓它中間那一條，記下是文件的哪一行（往下一行、一路念下去用）
+		left, top, w, h = found.rects[0]
+		old, self.cur = self.cur, None
+		res = self._grabText(x, top + h // 2, unit)
+		if self.cur is None:
+			self.cur = old
+			res.math = None
+		else:
+			self._rememberMath(self.cur, found)
+		res.x, res.y = x, y
+		return self._useMath(res, found)
+
+	def _grabText(self, x, y, unit):
 		res = self._grab(x, y, unit)
 		if res.text is None:
 			# Chrome 剛被 UI Automation 問到時才開始準備無障礙資訊，第一次常抓不到：等一下再試一次
@@ -1238,7 +1283,14 @@ class Grabber:
 			if not rects:
 				rects = self._visible(line, host)
 		self.cur = ("uia", line, host, unit)
-		return Result("move", text=text, rects=rects, origin=origin)
+		res = Result("move", text=text, rects=rects, origin=origin)
+		if rects:
+			left, top, w, h = rects[0]
+			found = wordmath.atPoint(left + w // 2, top + h // 2, whole=True)
+			if found is not None and found.rects:
+				self._rememberMath(self.cur, found)
+				self._useMath(res, found)
+		return res
 
 	def _waitVisible(self, rng, host, tries):
 		for _i in range(tries):
@@ -1334,6 +1386,9 @@ class Grabber:
 		cur = self.cur
 		if cur is None:
 			return Result("rects")
+		for c, found in self._maths:
+			if c is cur:
+				return Result("rects", rects=found.where())
 		if cur[0] == "edit":
 			return Result("rects", rects=editRects(cur[1], cur[2]))
 		if cur[0] == "ia2":
