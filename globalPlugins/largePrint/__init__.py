@@ -8,6 +8,7 @@
 #   從內容分出來，預設放在狀態列（設定可改成不顯示、跟內容一起）。
 # 大字開著時，翻頁、字大小的按鍵不停語音（包住 KeyboardInputGesture.speechEffectWhenExecuted）。
 
+import bisect
 import collections
 import ctypes
 import json
@@ -39,9 +40,11 @@ from speech.extensions import filter_speechSequence, pre_speech
 
 from .core import frame as coreFrame
 from .core import zhuyin
+from . import mathpic
 from .core.frame import DEFAULT_FACE, BigTextFrame, displayGeometry
 from .core.settingsui import DisplaySettings
-from .core.text import PAGE_CUT_RE, locateCaret
+from .core.mathtext import MathLine, MathText, insert as insertText, make as makeMath, spansOf
+from .core.text import PAGE_CUT_RE
 
 # 附加元件在執行的記號：大字顯示獨立版（app）看到它，會問要不要把自己關掉（不要兩個大字視窗）。
 # 名稱要跟 app/largeprint_app.py 的 ADDON_MUTEX 一樣
@@ -336,6 +339,47 @@ def _buildNoise():
 	return words, re.compile("^(?:" + "|".join(f"(?:{p})" for p in pats) + ")$")
 
 
+class Content(str):
+	"""文件裡的字。跟 NVDA 自己的提示（「數學」「頁」「表格」）長得一樣時，大字才知道要留著。"""
+
+
+class _ContentMarker:
+	"""包住 speech.getTextInfoSpeech：它從 getTextWithFields 拿到的字都換成 Content。"""
+
+	def __init__(self):
+		from speech import speech as inner
+
+		self._modules = [m for m in (inner, speech) if hasattr(m, "getTextInfoSpeech")]
+		orig = self._orig = inner.getTextInfoSpeech
+		self.active = True
+
+		def getTextInfoSpeech(info, *args, **kwargs):
+			if self.active:
+				try:
+					get = info.getTextWithFields
+
+					def marked(*a, **k):
+						return [Content(x) if type(x) is str else x for x in get(*a, **k)]
+
+					info.getTextWithFields = marked
+				except Exception:
+					log.debugWarning("largePrint: cannot mark document text", exc_info=True)
+			try:
+				yield from orig(info, *args, **kwargs)
+			finally:
+				info.__dict__.pop("getTextWithFields", None)
+
+		self._wrapper = getTextInfoSpeech
+		for m in self._modules:
+			m.getTextInfoSpeech = getTextInfoSpeech
+
+	def close(self):
+		self.active = False
+		for m in self._modules:
+			if m.getTextInfoSpeech is self._wrapper:
+				m.getTextInfoSpeech = self._orig
+
+
 def _isCandidate(obj):
 	try:
 		from NVDAObjects.behaviors import CandidateItem
@@ -518,6 +562,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._uiMessageWrapper = message
 		ui.message = message
 
+		self.maths = mathpic.MathPictures(self._mathDrawn)
+		try:
+			self._marker = _ContentMarker()
+		except Exception:
+			self._marker = None
+			log.debugWarning("largePrint: cannot mark document text", exc_info=True)
 		# 在所有 filter（含 WorldVoice 套語音字典）之前抄下原文
 		# _prevApply：替換前物件上自己的 apply（別的附加元件先換過的話是它的；沒有是 None）
 		self._prevApply = filter_speechSequence.__dict__.get("apply")
@@ -526,6 +576,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		def apply(value, **kwargs):
 			if not self._active:
 				return self._origApply(value, **kwargs)
+			self.maths.watch()
 			if not isinstance(value, list):
 				value = list(value)
 			if not self._suppress:
@@ -594,6 +645,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._mutex))
 			self._mutex = None
 		pre_speech.unregister(self.onPreSpeech)
+		self.maths.close()
+		if self._marker:
+			self._marker.close()
 		# 大字開著時重新載入外掛或停用附加元件：把暫停的放大鏡開回來
 		self._resumeMagnifier()
 		if self._lineTimer:
@@ -638,29 +692,34 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		mode = conf()["structure"]
 		segments = []  # (插入位置, 內容, 角色狀態位置資訊)
 		parts, infos = [], []
+		maths = []  # 每個 parts 是哪個數學式的念法，不是數學式是 None
 		start = 0
 		# 內容的字串：(序列第幾項, 屬於第幾段, 在這段內容裡從第幾個字開始, 前面去掉幾個空白)
 		contentItems = []
 
 		def flush():
 			if parts or (infos and mode == "status"):
-				segments.append((start, " ".join(parts), " ".join(infos)))
+				segments.append((start, mathpic.join(parts, maths), " ".join(infos)))
 
 		for i, item in enumerate(seq):
 			if isinstance(item, CallbackCommand):
 				flush()
-				parts, infos = [], []
+				parts, infos, maths = [], [], []
 				start = i + 1
 			elif isinstance(item, str):
 				s = item.strip()
 				if not s:
 					continue
-				if mode != "inline" and (s in self._noiseWords or self._noiseRe.match(s)):
+				math = getattr(item, "math", None)
+				if math is None and getattr(item, "spans", None):
+					math = mathpic.Scripts(item, s)
+				if math is None and mode != "inline" and not isinstance(item, Content) and (s in self._noiseWords or self._noiseRe.match(s)):
 					infos.append(s)
 				else:
 					off = sum(len(p) for p in parts) + len(parts)  # 段內容是 " ".join(parts)
 					contentItems.append((i, len(segments), off, len(item) - len(item.lstrip())))
 					parts.append(s)
+					maths.append(math)
 		flush()
 		self._raw = [(t, info) for _i, t, info in segments]
 		mouse = self._rawMouse = self._inMouse
@@ -706,10 +765,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		if frame.pageCount < 2 or frame.layoutText != text:
 			return
-		loc = locateCaret(text, frame.lines, offset)
+		loc = frame.locate(offset)
 		if not loc:
 			return
-		page = loc[0] // frame.perPage
+		page = frame.pageOf(loc[0])
 		if page > self.pageIndex:
 			self.pageIndex = page
 			self._refresh()
@@ -1060,6 +1119,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if not provider:
 			return text, offset
 		out = []  # (字, 是不是算式)
+		mathMls = []
 		depth = 0  # 在算式裡第幾層（算式裡的字略過）
 		for f in fields:
 			if isinstance(f, str):
@@ -1072,18 +1132,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				if depth == 0:
 					spoken = ""
 					try:
-						seq = provider.getSpeechForMathMl(line.getMathMl(f.field))
+						mathMl = line.getMathMl(f.field)
+						seq = provider.getSpeechForMathMl(mathMl)
 						spoken = " ".join(s.strip() for s in seq if isinstance(s, str) and s.strip())
 					except Exception:
 						log.debugWarning("largePrint: 讀算式念法失敗", exc_info=True)
-					if not spoken:
-						return text, offset
-					if out and out[-1][0] and not out[-1][0][-1].isspace():
-						out.append((" ", False))
-					out.append((spoken, True))
+					if spoken:  # 空的方程式（沒有內容的殼）、讀不到的：只略過這一個
+						mathMls.append(mathMl)
+						if out and out[-1][0] and not out[-1][0][-1].isspace():
+							out.append((" ", False))
+						out.append((spoken, True))
 				depth += 1
 			elif isinstance(f, textInfos.FieldCommand) and f.command == "controlEnd" and depth:
 				depth -= 1
+		if not mathMls:
+			return text, offset
 		# 去掉行尾換行，算出每塊在新字串的位置
 		while out and not out[-1][1] and out[-1][0].endswith(("\r", "\n")):
 			s = out[-1][0].rstrip("\r\n")
@@ -1114,7 +1177,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			newOffset = len(newText) - after
 		else:
 			newOffset = mathEnd
-		return newText.rstrip(), max(0, min(newOffset, len(newText.rstrip())))
+		newText = newText.rstrip()
+		newOffset = max(0, min(newOffset, len(newText)))
+		spans, at, found = [], 0, iter(mathMls)
+		for s, m in out:
+			if m:
+				spans.append((at, at + len(s.rstrip()), next(found)))
+			at += len(s)
+		return makeMath(newText, spans), newOffset  # 算式的位置也記著：大字畫成圖
+
+	@staticmethod
+	def _scriptsAsSpoken(line, text, offset):
+		"""那一行有用上標、下標格式打的字（x²）：換成念法、記著原本的樣子，大字照排版畫。nemethWord 提供。"""
+		get = getattr(line, "withScripts", None)
+		got = get(str(text), spansOf(text)) if get and text.strip() else None
+		if not got:
+			return text, offset
+		new, spans, where = got
+		at = bisect.bisect_left(where, offset)
+		if at < len(where) and where[at] != offset and at:
+			at = bisect.bisect_left(where, where[at - 1])  # 單位、化學式中間的字
+		return makeMath(new, spans), at
 
 	def _showCaretLine(self):
 		self._lineTimer = None
@@ -1143,6 +1226,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				text, offset = self._mathAsSpoken(line, text, offset)
 			except Exception:
 				log.debugWarning("largePrint: 算式換成念法失敗", exc_info=True)
+			try:
+				text, offset = self._scriptsAsSpoken(line, text, offset)
+			except Exception:
+				log.debugWarning("largePrint: 上標、下標換成念法失敗", exc_info=True)
 		except Exception:
 			log.debugWarning("largePrint: 讀游標那一行失敗", exc_info=True)
 			if fallback:
@@ -1166,7 +1253,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					if k >= 0:
 						start = k
 					else:
-						text = text[:offset] + s + text[offset:]
+						text = insertText(text, offset, s)
 						start = offset
 					sel = comp.readingSelectionOffsets if comp.isReading else comp.compositionSelectionOffsets
 					pos = sel[0] if 0 < sel[0] <= len(s) else len(s)
@@ -1206,6 +1293,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		text, info, caret = self.history[self.browseIndex]
 		label = _("item {index}/{count}").format(index=self.browseIndex + 1, count=len(self.history))
 		return text, "\u3000".join(s for s in (locked, label) if s), info, caret
+
+	# ---- 數學式的圖（core.frame 叫的）----
+	def mathPicture(self, text, px, colour, maxW, maxH):
+		return self.maths.picture(text, px, colour, maxW, maxH, bool(conf()["bold"]))
+
+	def mathPictures(self, maths, px, colour, maxW, maxH):
+		return self.maths.pictures(maths, px, colour, maxW, maxH, bool(conf()["bold"]))
+
+	def mathWaiting(self):
+		pass  # 畫好會再叫 _mathDrawn
+
+	def _mathDrawn(self):
+		if self.shown and self.history and isinstance(self.currentView()[0], (MathText, MathLine)):
+			self._refresh()
 
 	def _refresh(self):
 		if self.frame and self.shown:
@@ -1449,13 +1550,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._refresh()
 		if not conf()["speakOnPage"] or not self.frame:
 			return
-		text = ""
-		for line in self.frame.pageLines:
-			# 英文在行尾斷開的地方補回空格
-			if text and text[-1].isascii() and text[-1].isalnum() and line[:1].isascii() and line[:1].isalnum():
-				text += " "
-			text += line
-		if not text:
+		text = self.frame.pageText()
+		if not text.strip():
 			return
 		self._suppress += 1
 		try:

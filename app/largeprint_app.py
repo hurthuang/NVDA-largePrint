@@ -28,9 +28,10 @@ import wx  # noqa: E402
 import wx.adv  # noqa: E402
 
 from core import frame as coreFrame  # noqa: E402
+from core import mathdraw  # noqa: E402
 from core import zhuyin  # noqa: E402
 from core.colours import parseColour  # noqa: E402
-from core.text import cleanText, locateCaret  # noqa: E402
+from core.text import cleanText  # noqa: E402
 
 import autoread  # noqa: E402
 import autostart  # noqa: E402
@@ -41,8 +42,7 @@ import ime
 import hotkeys  # noqa: E402
 import highlight  # noqa: E402
 import magnifier  # noqa: E402
-import mathdraw  # noqa: E402
-from mathspeech import MathText  # noqa: E402
+from mathspeech import MATH_DIR, MathText  # noqa: E402
 import settingsdlg  # noqa: E402
 import charread  # noqa: E402
 import typeecho  # noqa: E402
@@ -298,7 +298,7 @@ class Controller(wx.Frame):
 		self._candSaved = None
 		self._candText = None
 		coreFrame.setHost(self)
-		self.painter = mathdraw.Painter(self._mathDrawn)
+		self.painter = mathdraw.Painter(self._mathDrawn, MATH_DIR)
 		self.frame = coreFrame.BigTextFrame(self, APP_NAME)
 		self.highlight = highlight.Highlight(self._highlightOptions, self._frameHwnd)
 		self.magnifier = magnifier.Magnifier(self._overlayHwnds)
@@ -1564,9 +1564,9 @@ class Controller(wx.Frame):
 			return
 		if pos is None or pos < 0 or self._manualPage or f.layoutText != text or f.pageCount < 2:
 			return
-		loc = locateCaret(text, f.lines, pos)
-		if loc and loc[0] // f.perPage > self.pageIndex:
-			self.pageIndex = loc[0] // f.perPage
+		loc = f.locate(pos)
+		if loc and f.pageOf(loc[0]) > self.pageIndex:
+			self.pageIndex = f.pageOf(loc[0])
 			self._refresh()
 
 	def _pageStart(self, page):
@@ -1575,11 +1575,11 @@ class Controller(wx.Frame):
 		text = self.currentView()[0]
 		if page <= 0 or f.layoutText != text or not f.lines:
 			return 0
-		target = page * f.perPage
+		target = f.pageStarts[min(page, len(f.pageStarts) - 1)]
 		lo, hi = 0, len(text)
 		while lo < hi:
 			mid = (lo + hi) // 2
-			loc = locateCaret(text, f.lines, mid)
+			loc = f.locate(mid)
 			if loc and loc[0] >= target:
 				hi = mid
 			else:

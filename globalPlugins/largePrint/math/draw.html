@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>LargePrint math</title>
+<script>
+// 大字顯示：MathML → PNG（mathdraw.py 用）
+MathJax = {
+	loader: {load: ["input/mml"]},
+	svg: {fontCache: "none", unknownFamily: "Microsoft JhengHei, sans-serif"},
+	startup: {typeset: false},
+	options: {enableMenu: false},
+};
+async function draw(mathml, px, colour, maxW, maxH, script, stroke) {
+	await MathJax.startup.promise;
+	const math = new DOMParser().parseFromString(mathml, "text/xml").documentElement;
+	if (math.localName !== "math") throw new Error("not MathML");
+	math.setAttribute("display", "block");
+	math.setAttribute("scriptsizemultiplier", script);
+	const node = await MathJax.mathml2svgPromise(new XMLSerializer().serializeToString(math), {em: px, ex: px / 2, containerWidth: 1e6});
+	const svg = node.querySelector("svg");
+	if (!svg || svg.querySelector("[data-mml-node=merror]")) throw new Error("MathJax error");
+	// 四周多留一點：中文字比 MathJax 估的高
+	const pad = 120, box = svg.getAttribute("viewBox").split(/\s+/).map(Number);
+	box[0] -= pad / 2; box[1] -= pad; box[2] += pad; box[3] += pad * 2;
+	svg.setAttribute("viewBox", box.join(" "));
+	let w = box[2] * px / 1000, h = box[3] * px / 1000;
+	const fit = Math.min(1, maxW / w, maxH / h);
+	w = Math.max(1, Math.ceil(w * fit)); h = Math.max(1, Math.ceil(h * fit));
+	svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+	svg.setAttribute("width", w); svg.setAttribute("height", h);
+	svg.style.color = colour;
+	for (const g of svg.querySelectorAll('g[stroke-width="0"]')) g.setAttribute("stroke-width", stroke);
+	const img = new Image();
+	img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+	await img.decode();
+	const c = document.createElement("canvas");
+	c.width = w; c.height = h;
+	c.getContext("2d").drawImage(img, 0, 0, w, h);
+	return {png: c.toDataURL("image/png"), fit, depth: (box[1] + box[3]) * px / 1000 * fit};
+}
+function go(id, ...a) {
+	draw(...a).then(
+		r => window.lp.postMessage(JSON.stringify({id, ...r})),
+		e => window.lp.postMessage(JSON.stringify({id, error: String(e)})));
+}
+</script>
+<script src="mathjax/tex-svg.js"></script>

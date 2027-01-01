@@ -2,3 +2,5 @@
 *.mo binary
 # 獨立版不放進 .nvda-addon（git archive）
 app export-ignore
+# 第三方元件：照原樣放，不換行尾
+globalPlugins/largePrint/math/** -text
