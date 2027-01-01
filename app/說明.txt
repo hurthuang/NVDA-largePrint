@@ -97,7 +97,8 @@ Word 的數學式
 -------------
 滑鼠指到 Word 裡的數學式，或把文字游標移到數學式裡，大字會顯示排好的數學式（分數、根號、次方照原本的樣子放大），
 不是顯示念法的文字。念法用聽的：Ctrl+Alt+S，或打開自動朗讀。太寬放不下時會自動縮小到放得下。
-只有用 Word「插入 → 方程式」做的數學式可以；MathType、舊的方程式編輯器和網頁上的數學式還不行。
+Word「插入 → 方程式」、MathType、舊的方程式編輯器（方程式 3.0）做的數學式，和舊考卷常見的 EQ 欄位都可以，
+不用另外安裝 MathType。網頁上的數學式還不行。
 畫數學式要用 Windows 的 WebView2（Windows 11 和有裝新版 Edge 的電腦都有）；沒有的話，大字會顯示念法的文字。
 
 YouTube、Netflix 字幕
@@ -123,4 +124,4 @@ Edge、Chrome（含設定頁）、Brave、Word、LibreOffice Writer、用 Edge �
 授權
 ----
 GPL v2（LICENSE.txt）。注音字型是注音芫荽（OFL），破音字資料來自小麥注音（MIT）等，見 _internal\core\zhuyin 裡的授權檔。
-數學式用 MathJax（Apache 2.0）畫，用 MathCAT（MIT）念，授權全文在 _internal\licenses。
+數學式用 MathJax（Apache 2.0）畫，用 MathCAT（MIT）念，EQ 欄位用 latex2mathml（MIT）轉換，授權全文在 _internal\licenses。
