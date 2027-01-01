@@ -5,6 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import captions  # noqa: E402
 from captions import Caption, Speaker, group, joinLines, pick  # noqa: E402
 
 
@@ -43,10 +44,112 @@ class Pick(unittest.TestCase):
 		"""指到字幕時控制列把字幕往上推；收起來後單行字幕落到底部，還是同一塊。"""
 		self.assertTrue(pick([Caption(["單行"], [(260, 476, 250, 21)])], 385, 374, True))
 
+	def test_first_point_near(self):
+		"""剛指過去：滑鼠一動控制列就出現，字幕在上面一截；或控制列剛收起來，字幕落回下面。"""
+		low = Caption(["單行"], [(882, 883, 156, 47)])
+		self.assertIs(pick([low], 960, 960), low)
+		self.assertIs(pick([low], 960, 800), low)
+		self.assertIsNone(pick([low], 960, 700))
+
 	def test_following(self):
 		self.assertIs(pick([self.high, self.low], 1100, 820, True), self.low)
 		self.assertIsNone(pick([self.high], 500, 910, True))
 		self.assertIsNone(pick([], 500, 910, True))
+
+
+class Rect:
+	def __init__(self, *r):
+		self.left, self.top, self.right, self.bottom = r
+
+
+class Element:
+	CurrentClassName = ""
+	CurrentBoundingRectangle = CachedBoundingRectangle = Rect(0, 100, 1900, 1000)
+
+	def __init__(self, kind):
+		self.CurrentControlType = kind
+
+
+class FakeUia:
+	"""滑鼠下面的元件往上都找不到播放器（Netflix 控制列出現時）；播放器要從視窗找。"""
+	RawViewWalker = RawViewCondition = None
+	under = 50026
+
+	def __init__(self):
+		self.RawViewWalker = self
+		self.player = Element(50026)
+
+	def CreatePropertyConditionEx(self, *a):
+		return a
+
+	CreatePropertyCondition = CreatePropertyConditionEx
+
+	def CreateCacheRequest(self):
+		return self
+
+	def AddProperty(self, p):
+		pass
+
+	def ElementFromPoint(self, p):
+		return Element(self.under)
+
+	def GetParentElement(self, el):
+		return None
+
+	def ElementFromHandle(self, h):
+		return self
+
+	def FindFirstBuildCache(self, *a):
+		return self.player
+
+
+class Follow(unittest.TestCase):
+	BUTTON = 50000
+
+	def setUp(self):
+		class UIA:
+			tagPOINT = staticmethod(lambda x, y: (x, y))
+		self.uia = FakeUia()
+		self.r = r = captions.Reader(self.uia, UIA)
+		r._root = lambda x, y: 1
+		self.cap = Caption(["字"], [(800, 883, 300, 47)])
+		r._captions = lambda: [self.cap] if self.cap else []
+		old = captions.user32.GetWindowTextW
+		self.addCleanup(lambda: setattr(captions.user32, "GetWindowTextW", old))
+		self.title = "Netflix - Brave"
+
+		def text(h, buf, n):
+			buf.value = self.title
+		captions.user32.GetWindowTextW = text
+
+	def test_player_from_window(self):
+		self.assertEqual(self.r.at(950, 900), (True, self.cap, True))
+		self.title = "LINE"
+		self.assertEqual(self.r.at(950, 900), (False, None, False))
+
+	def test_controls_cover(self):
+		"""停下來時指到控制列的按鈕：等控制列收起來就看字幕。"""
+		self.uia.under = self.BUTTON
+		self.assertEqual(self.r.at(950, 900), (True, None, False))
+		self.assertEqual(self.r.poll(950, 900), (True, None))
+		self.uia.under = 50026
+		self.assertEqual(self.r.poll(950, 900), (True, self.cap))
+
+	def test_nudge(self):
+		"""看到一半輕輕碰到滑鼠：繼續看。移到遠一點的按鈕：讀按鈕。"""
+		self.r.at(950, 900)
+		self.uia.under = self.BUTTON
+		self.assertEqual(self.r.at(955, 905), (True, self.cap, True))
+		self.assertEqual(self.r.at(1100, 905), (True, None, False))
+
+	def test_lost_and_back(self):
+		"""被音量、通知蓋住，收起來之後接著看。"""
+		self.r.at(950, 900)
+		self.r._root = lambda x, y: None
+		self.assertEqual(self.r.poll(950, 900), (False, None))
+		self.assertEqual(self.r.poll(950, 900), (False, None))
+		self.r._root = lambda x, y: 1
+		self.assertEqual(self.r.poll(950, 900), (True, self.cap))
 
 
 class Speak(unittest.TestCase):

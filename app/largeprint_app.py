@@ -242,6 +242,7 @@ def lastInputTick():
 CARET_WINDOW = 1.5
 CARET_POLL = 0.12
 CAPTION_POLL = 0.2  # 滑鼠停在影片上時，多久看一次字幕
+CAPTION_RETRY = 1  # 影片被別的視窗蓋住、播放器不見了：多久找一次
 CAPTION_KEEP = 5  # 沒有字幕多久才收起上一句
 ECHO_POLL = 0.06  # 邊打邊念開著時讀得勤一點，聲音才跟得上
 # 邊打邊念要知道剛剛按了什麼（只看這幾個鍵有沒有按過，不攔截、不記錄打的字）
@@ -336,6 +337,7 @@ class Controller(wx.Frame):
 		self._capSpeaking = False  # 現在念的是字幕
 		self._capSaid = ""  # 念的是哪一句（大字可能已經換到下一句了）
 		self._capCtrl = False  # 在字幕上按著 Ctrl：放開前按了別的鍵就是快速鍵，不算停
+		self._capLost = None  # 看字幕看到一半影片不見了：那時滑鼠的位置，沒移開就一直找
 		self._capText = None
 		self._capRects = []
 		self._capRolling = False
@@ -694,6 +696,9 @@ class Controller(wx.Frame):
 		if self._player and self._probed == pos and now - self._capPolledAt >= CAPTION_POLL:
 			self._capPolledAt = now
 			self.grabber.captions(*pos)
+		elif not self._player and self._capLost == pos == self._probed and now - self._capPolledAt >= CAPTION_RETRY:
+			self._capPolledAt = now
+			self.grabber.captions(*pos)
 		if now - self._movedAt < self.settings["dwellMs"] / 1000 or self._probed == pos:
 			return
 		self._probed = pos
@@ -709,10 +714,15 @@ class Controller(wx.Frame):
 		if (res.x, res.y) != self._lastPos:
 			return  # 滑鼠已經移走了
 		if not res.player:
+			if not self._player:
+				return  # 還沒找到，等一下再找
+			if self.capVoice.last or self._onCaption():
+				self._capLost = self._lastPos
 			self._player = False
 			self._probed = None  # 影片不在滑鼠下面了（捲走、換網頁）：照平常重新抓
 			self._leaveCaption()
 			return
+		self._player = True
 		if self.locked:
 			return
 		if res.caption:
