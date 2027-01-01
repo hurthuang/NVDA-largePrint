@@ -751,7 +751,7 @@ class Controller(wx.Frame):
 		text = self._textOf(res)
 		if not text:
 			return
-		self.capVoice.show(res.caption, text)
+		self.capVoice.show(res.caption, text, time.monotonic())
 		live = self._onCaption() and self._capRolling and res.caption.rolling
 		self._mode = "mouse"
 		self._capText, self._capRects, self._capRolling = text, res.rects, res.caption.rolling
@@ -775,8 +775,10 @@ class Controller(wx.Frame):
 			self._capSpeaking = False
 		if not self.settings["capSpeak"] or not self.voice.ok:
 			self.capVoice.pending = ""
+			self.capVoice.stream = captions.Stream()
 			return
-		text = self.capVoice.due(self._capSpeaking or self._reading or self._echoing or self._autoSpeaking)
+		text = self.capVoice.due(self._capCtrl or self._capSpeaking or self._reading or self._echoing or self._autoSpeaking,
+			time.monotonic())
 		if text and not nvdaRunning():
 			self._capSpeaking, self._capSaid = True, text
 			self._resume, self._paused, self._endText = None, "", ""

@@ -199,6 +199,44 @@ class Speak(unittest.TestCase):
 		self.s.show(self.cap, "二")
 		self.assertEqual(self.s.due(False), "二")
 
+	def test_translated(self):
+		"""翻譯的自動字幕：新加的字照標點一小句一小句念，捲動、斷行改變不重念。"""
+		s, said = self.s, []
+		steps = [
+			["錄製"], ["錄製，即"], ["錄製，即每秒 "], ["錄製，即每秒 30 幀的 ", "3K 解析度"],
+			["錄製，即每秒 30 幀的 3K 解析度", "。 Ray-Ban "], ["。 Ray-Ban Meta ", "和Meta AI 眼鏡都"],
+			["和Meta AI 眼鏡都配備了麥克風，即"]]
+		for i, lines in enumerate(steps):
+			s.show(Caption(lines, [], True, True), "".join(lines), i * 0.3)
+			said.append(s.due(False, i * 0.3))
+		self.assertEqual([t for t in said if t],
+			["錄製，", "即每秒 30 幀的 3K 解析度。", "Ray-Ban Meta 和Meta AI 眼鏡都配備了麥克風，"])
+		self.assertEqual(s.due(False, 2.0), "")
+		self.assertEqual(s.due(False, 3.1), "即")  # 停住了：沒有標點也念
+		self.assertEqual(s.due(False, 9.0), "")
+
+	def test_translated_lag(self):
+		"""來不及念：前面的跳過，從一小句的開頭接。"""
+		text = "".join(f"第{n}句有十個字左右喔，" for n in "一二三四五六七八九")
+		self.s.show(Caption([text], [], True, True), text, 0.0)
+		self.assertEqual(self.s.due(True, 0.1), "")
+		out = self.s.due(False, 0.2)
+		self.assertTrue(out.startswith("第") and out.endswith("第九句有十個字左右喔，"))
+		self.assertLess(len(out), 72)
+
+	def test_translated_long(self):
+		"""很長都沒有標點：先念；英文換行的地方要有空白；小數點不切開。"""
+		self.s.show(Caption(["大" * 31], [], True, True), "", 0.0)
+		self.assertEqual(self.s.due(False, 0.1), "大" * 31)
+		self.s.show(Caption(["大" * 31 + "共 3.5 the", "Meta。"], [], True, True), "", 0.2)
+		self.assertEqual(self.s.due(False, 0.3), "共 3.5 the Meta。")
+
+	def test_translated_mute(self):
+		self.s.show(Caption(["一二三。"], [], True, True), "一二三。", 0.0)
+		self.s.mute()
+		self.s.show(Caption(["一二三。四五六。"], [], True, True), "一二三。四五六。", 0.1)
+		self.assertEqual(self.s.due(False, 9.0), "")
+
 	def test_auto_generated(self):
 		self.s.show(self.auto, "一")
 		self.assertEqual(self.s.due(False), "")

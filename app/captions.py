@@ -5,6 +5,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import os
+import re
 
 import comtypes
 
@@ -25,7 +26,9 @@ SITES = (
 TITLES = ("YouTube", "Netflix")  # 視窗名稱，順序同 SITES
 CONTROLS = ("ytp-chrome-bottom", "bottom-controls")  # 影片下面的控制列
 BROWSERS = ("Chrome_WidgetWin", "MozillaWindowClass")
-NAME, RECT, TYPE, CLASS = 30005, 30001, 30003, 30012
+NAME, RECT, TYPE, CLASS, CULTURE = 30005, 30001, 30003, 30012, 30015
+# 字幕標的語言是這兩個（zh-Hant、zh-Hans）：YouTube 翻譯成中文的。影片原本的中文字幕標 zh-TW、zh-CN
+TRANSLATED = (0x7C04, 0x0004)
 TEXT = 50020
 # 滑鼠下面是這些才算指著影片：群組、文字、窗格、自訂；按鈕、進度列、選單照平常讀
 VIDEO_TYPES = (50026, 50020, 50033, 50025)
@@ -35,10 +38,11 @@ NUDGE = 24  # 滑鼠移動不超過這麼多點，算是輕輕碰到，不是要
 
 
 class Caption:
-	"""lines：每一行的字；rects：每一行的位置 [(左, 上, 寬, 高)]；rolling：自動產生、一個詞一個詞加上去的。"""
+	"""lines：每一行的字；rects：每一行的位置 [(左, 上, 寬, 高)]；rolling：自動產生、一個詞一個詞加上去的；
+	translated：自動產生再翻譯成中文的。"""
 
-	def __init__(self, lines, rects, rolling=False):
-		self.lines, self.rects, self.rolling = lines, rects, rolling
+	def __init__(self, lines, rects, rolling=False, translated=False):
+		self.lines, self.rects, self.rolling, self.translated = lines, rects, rolling, translated
 
 	@property
 	def text(self):
@@ -105,8 +109,66 @@ def pick(caps, x, y, following=False):
 	return best and best[1]
 
 
+def _cost(text):
+	"""念起來大概多長：中文一個字算 1，英文、數字一個字元算 0.4。"""
+	return sum(1 if _wide(c) else 0.4 for c in text if c.isalnum())
+
+
+class Stream:
+	"""翻譯的自動字幕：一個詞一個詞加在後面，上面的行捲走。找出新加的字，照標點一小句一小句念。"""
+	IDLE = 1.2  # 這麼久沒有新的字：沒有標點也念
+	LONG = 30  # 這麼長還沒有標點：先念
+	LAG = 60  # 還沒念的超過這麼長：舊的跳過，不要越念越落後
+	_END = re.compile("[，。！？；：、!?;…]+|[,.:](?=\\s)")
+
+	def __init__(self):
+		self._seen = self._buf = ""
+		self._grewAt = 0.0
+
+	def feed(self, lines, now, quiet=False):
+		"""現在畫面上的字幕。quiet：只記下看過了，不念。"""
+		raw = ""
+		for line in lines:
+			if raw and line and not raw[-1].isspace() and not _wide(raw[-1]) and not _wide(line[0]):
+				raw += " "  # 英文換行的地方
+			raw += line
+		at = [i for i, c in enumerate(raw) if not c.isspace()]
+		text = "".join(raw[i] for i in at)
+		k = min(len(text), len(self._seen))
+		while k and not self._seen.endswith(text[:k]):
+			k -= 1
+		if k == 1 and len(text) > 1 and len(self._seen) > 1:
+			k = 0  # 只有一個字剛好一樣：不是同一段
+		self._seen = text
+		if k < len(text):
+			self._grewAt = now
+			self._buf += raw[at[k - 1] + 1 if k else 0:]
+		if quiet:
+			self._buf = ""
+
+	def take(self, now):
+		"""可以念的下一小句；還不到時候是空字串。"""
+		start = next((i for i, c in enumerate(self._buf) if c.isalnum()), None)
+		if start is None:
+			return ""
+		b = self._buf[start:]
+		ends = [m.end() for m in self._END.finditer(b)]
+		if _cost(b) > self.LAG:
+			skip = next((e for e in ends if _cost(b[e:]) <= self.LAG), None)
+			if skip and _cost(b[skip:]):
+				b = b[skip:]
+				ends = [e - skip for e in ends if e > skip]
+		if now - self._grewAt >= self.IDLE or not ends and _cost(b) >= self.LONG:
+			end = len(b)
+		else:
+			end = ends[-1] if ends else 0
+		self._buf = b[end:]
+		return " ".join(b[:end].split())
+
+
 class Speaker:
-	"""念字幕：決定現在要不要念、念哪一句。只留最新的一句，念完手上這句才念它；自動產生的字幕不念。"""
+	"""念字幕：決定現在要不要念、念哪一句。只留最新的一句，念完手上這句才念它。
+	自動產生的字幕跟影片的聲音一樣，不念；翻譯成中文的才念（Stream）。"""
 	GAP = 0.6  # 字幕不見這麼久之後又出現同樣的字：是另一句，要再念
 
 	def __init__(self):
@@ -115,12 +177,16 @@ class Speaker:
 	def gone(self):
 		"""滑鼠離開字幕了：之後再指回來從頭開始。"""
 		self.last = self.pending = ""
+		self.stream = Stream()
 		self.muted = False
 		self._blankAt = None
 
-	def show(self, cap, text):
+	def show(self, cap, text, now=0.0):
 		self._blankAt = None
-		if cap.rolling:
+		if cap.translated:
+			self.pending, self.last = "", text
+			self.stream.feed(cap.lines, now, self.muted)
+		elif cap.rolling:
 			self.pending = ""
 		elif text != self.last:
 			self.last = text
@@ -136,10 +202,13 @@ class Speaker:
 	def mute(self):
 		"""按了 Ctrl：這次停在字幕上都不念了。"""
 		self.muted, self.pending = True, ""
+		self.stream.feed([], 0, True)
 
-	def due(self, busy):
-		if busy or not self.pending:
+	def due(self, busy, now=0.0):
+		if busy:
 			return ""
+		if not self.pending:
+			return self.stream.take(now)
 		text, self.pending = self.pending, ""
 		return text
 
@@ -158,7 +227,7 @@ class Reader:
 		self._window = None  # 這個播放器的字幕框要怎麼找
 		self._text = uia.CreatePropertyCondition(TYPE, TEXT)
 		self._cache = uia.CreateCacheRequest()
-		for prop in (NAME, RECT, CLASS):
+		for prop in (NAME, RECT, CLASS, CULTURE):
 			self._cache.AddProperty(prop)
 		self._cache.TreeFilter = uia.RawViewCondition
 
@@ -231,7 +300,8 @@ class Reader:
 				got.append((w.CachedName or "", r.left, r.top, r.right, r.bottom))
 			lines, rects = group(got)
 			if lines:
-				out.append(Caption(lines, rects, "rollup" in (win.CachedClassName or "")))
+				rolling = "rollup" in (win.CachedClassName or "")
+				out.append(Caption(lines, rects, rolling, rolling and win.CachedCulture in TRANSLATED))
 		return out
 
 	def _follow(self, x, y):
