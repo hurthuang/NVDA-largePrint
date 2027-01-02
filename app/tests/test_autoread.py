@@ -216,5 +216,15 @@ class TestRawIndex(unittest.TestCase):
 		self.assertIsNone(autoread.rawIndex("甲乙丙丁", "甲乙", 1))
 
 
+class StopInMath(unittest.TestCase):
+	def test_comma_inside_math(self):
+		class Line(str):
+			spans = [(4, 13, "<m/>")]
+		t = Line("甲，若 根號 17，減 2 大於 1")
+		self.assertEqual(t[4:13], "根號 17，減 2")
+		self.assertEqual(autoread.stopAt(t, 12), 2)  # 算式裡的逗號不算，退到「若」
+		self.assertEqual(autoread.stopAt(t, 16), 2)
+
+
 if __name__ == "__main__":
 	unittest.main()

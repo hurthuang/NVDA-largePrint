@@ -3,12 +3,16 @@
 # SAPI 物件要在主執行緒（wx 的 STA）建立、使用。
 
 import logging
+import bisect
 import re
 import time
+import unicodedata
 from xml.sax.saxutils import escape, quoteattr
 
 import comtypes.client
 
+import saymath
+from core.mathtext import MathLine, isScript, spansOf
 from mathspeech import MathText
 
 log = logging.getLogger("largePrint.app")
@@ -20,7 +24,7 @@ SVSF_IS_NOT_XML = 16
 RUNNING = 2
 SAME = "same"  # 英文也用同一個語音
 
-_LATIN = "A-Za-z\u00c0-\u024f"
+_LATIN = "A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f"  # 不含夾在中間的 ×（D7）、÷（F7）：會被當成英文念 times
 # 一段英文：從字母開始，中間可以有空白、數字、半形標點，到最後一個英文單字為止（Windows 11 的 11 用中文念）
 _ENGLISH = re.compile(f"[{_LATIN}](?:[{_LATIN}0-9 \\t'’.,;:?!()\"“”&/\\-]*[{_LATIN}])?[0-9]*")
 # 真的英文單字：兩個字母以上、沒有跟數字連在一起。「(A) 15000」只有代號，不算英文句子，數字用中文念
@@ -29,9 +33,15 @@ _CODE = re.compile(f"[{_LATIN}][{_LATIN}0-9]*")
 _CJK = re.compile("[\u3040-\u30ff\u3100-\u312f\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]")
 
 
+def _isEnglish(text):
+	"""整句都是英文。只有 sin、cm、AB 這種算式裡的字不算。"""
+	return not _CJK.search(text) and any(
+		w.lower() not in saymath.MATH_WORDS and not (w.isupper() and len(w) <= 4) for w in _WORD.findall(text))
+
+
 def englishSpans(text):
 	"""要用英文語音念的部分 [(開始, 結束)]。"""
-	if not _CJK.search(text) and _WORD.search(text):
+	if _isEnglish(text):
 		return [(0, len(text))]  # 整句英文：數字也用英文念
 	out = []
 	for m in _ENGLISH.finditer(text):
@@ -42,9 +52,28 @@ def englishSpans(text):
 	return out
 
 
-def mixed(text, english):
+def sayable(text, spans=()):
+	"""數學符號換成念法（saymath.py）：回傳 (要念的字, 每個字對到原文第幾個字)；不用換是 (原文, None)。
+	整句英文交給英文語音，不插中文。"""
+	if _isEnglish(text):
+		return text, None
+	try:
+		return saymath.rewrite(text, spans)
+	except Exception:  # 規則寫錯也不能變成沒有聲音
+		log.exception("cannot rewrite symbols")
+		return text, None
+
+
+def mask(text, spans):
+	"""數學式的念法換成一樣長的國字：裡面的 x、y 不算英文。"""
+	for a, b in spans:
+		text = text[:a] + "國" * (b - a) + text[b:]
+	return text
+
+
+def mixed(text, english, masked=None):
 	"""英文的部分換成 english 這個語音：回傳 (SAPI 的 XML, 每個 XML 字元對到原文第幾個字)；沒有英文是 (None, None)。"""
-	spans = englishSpans(text)
+	spans = englishSpans(masked or text)
 	if not spans:
 		return None, None
 	out, where = [], []
@@ -66,12 +95,14 @@ def mixed(text, english):
 	return "".join(out), where
 
 
-def parts(text):
-	"""照語音切開：[(是不是英文, 開始, 結束)]，沒有字可以念的（空白、標點）併進前一段。"""
+def parts(text, masked=None):
+	"""照語音切開：[(是不是英文, 開始, 結束)]，沒有字可以念的（空白、標點）併進前一段；
+	× ÷ ＋ ＝ 這類符號要念，用中文念。"""
 	out, pos = [], 0
+	text = masked or text
 	for a, b in englishSpans(text) + [(len(text), len(text))]:
 		if a > pos:
-			if out and not any(c.isalnum() for c in text[pos:a]):
+			if out and not any(c.isalnum() or unicodedata.category(c)[0] == "S" for c in text[pos:a]):
 				out[-1] = (True, out[-1][1], a)
 			else:
 				out.append((False, pos, a))
@@ -92,6 +123,7 @@ class Voice:
 		self._v = None
 		self._text, self._at, self._mouth, self._quiet = "", 0.0, False, 0
 		self._english = None  # 念英文的語音（SAPI 的 Name），None＝不換
+		self._said = None  # 符號換成念法時：念的每個字對到原文第幾個字
 		self._where = None  # 念的是 XML 時：每個字元對到原文第幾個字
 		self._main = self._englishTok = None  # 選的語音、念英文的語音
 		self._split = False  # 有 OneCore 語音：不能在 XML 裡換語音，中英文切成一段一段念
@@ -168,6 +200,16 @@ class Voice:
 		if not self._v:
 			return
 		self.base = base
+		self._said = None
+		masked = None
+		if not isinstance(text, MathText):
+			spans = [(a, b) for a, b, _m in spansOf(text)] if isinstance(text, MathLine) else []
+			maths = [(a, b) for a, b, m in spansOf(text) if not isScript(m)] if spans else ()
+			text, self._said = sayable(str(text), maths)
+			if spans and self._said:  # 換過字，位置跟著換
+				spans = [(bisect.bisect_left(self._said, a), bisect.bisect_left(self._said, b)) for a, b in spans]
+			if spans:
+				masked = mask(text, spans)
 		self._text, self._at, self._mouth, self._quiet = text, time.monotonic(), False, 0
 		self._streams, self._mouthStream = {}, 0
 		if isinstance(text, MathText):
@@ -178,14 +220,14 @@ class Voice:
 			return
 		if self._split:
 			self._where = None
-			self._speakParts(text)
+			self._speakParts(text, masked)
 			return
-		xml, self._where = mixed(text, self._english) if self._english else (None, None)
+		xml, self._where = mixed(text, self._english, masked) if self._english else (None, None)
 		self._v.Speak(xml or text, SVSF_ASYNC | SVSF_PURGE | (SVSF_IS_XML if xml else SVSF_IS_NOT_XML))
 
-	def _speakParts(self, text):
+	def _speakParts(self, text, masked=None):
 		flags = SVSF_ASYNC | SVSF_PURGE | SVSF_IS_NOT_XML
-		for isEnglish, a, b in parts(text) or [(False, 0, len(text))]:
+		for isEnglish, a, b in parts(text, masked) or [(False, 0, len(text))]:
 			self._v.Voice = self._englishTok if isEnglish else self._main
 			self._streams[self._v.Speak(text[a:b], flags)] = (a, b - a)
 			flags = SVSF_ASYNC | SVSF_IS_NOT_XML
@@ -252,6 +294,9 @@ class Voice:
 		try:
 			if not self.speaking():
 				return None
-			return self.base + self._wordAt(self._v.Status)
+			p = self._wordAt(self._v.Status)
+			if self._said:
+				p = self._said[min(p, len(self._said) - 1)]
+			return self.base + p
 		except Exception:
 			return None

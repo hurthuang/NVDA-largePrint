@@ -19,7 +19,9 @@ import captions
 import ia2
 import magnifier
 import mathspeech
+import superscript
 import wordmath
+from typeecho import NAMES
 
 log = logging.getLogger("largePrint.app")
 
@@ -46,6 +48,7 @@ SCROLL_ITEM_PATTERN = 10017
 SCROLL_PATTERN = 10004
 SCROLL_SMALL_DECREMENT, SCROLL_NO_AMOUNT, SCROLL_SMALL_INCREMENT = 1, 2, 4
 IS_TEXT_PATTERN_AVAILABLE = 30040
+IS_SUBSCRIPT, IS_SUPERSCRIPT = 40016, 40017  # 文字的格式
 VALUE_IS_READ_ONLY = 30046
 IS_VALUE_PATTERN_AVAILABLE = 30043
 ENDPOINT_START, ENDPOINT_END = 0, 1
@@ -154,6 +157,8 @@ class Result:
 		self.player = False  # 滑鼠指著 YouTube 影片：之後要一直看字幕有沒有換
 		self.caption = None  # 是字幕：captions.Caption
 		self.root = None  # 影片在哪個視窗
+		self.spans = ()  # text 裡夾的數學式 [(從第幾個字, 到第幾個字, MathML)]
+		self.script = None  # 游標在上標、下標裡：(比較用的, 那個字的念法)
 		self.math = None  # 是一個數學式：MathML（text 是念法）
 		self.caretRects = []  # 抓一段時：游標那一行的位置（大字視窗避開這一行就好，整段可能太高）
 
@@ -171,6 +176,8 @@ class Grabber:
 		# ("uia", range, host, unit)、("edit", hwnd, 第幾行)、("ia2", 段落元件, IAccessibleText, 開頭, 結尾)（LibreOffice）
 		# 或 ("el", 元件, 字)（按鈕之類，不能往下一行）
 		self.cur = None
+		self._origin = {}  # 同上 → 每個字是原本的第幾個字（上標、下標換成念法時才有）
+		self._spans = {}  # _text 給的字 → 裡面的數學式 [(從第幾個字, 到第幾個字, MathML)]
 		self._maths = []  # 最近的數學式 [(當時的 cur, wordmath.Found)]：外框照整個數學式的位置
 		self._mathAt = (None, None)  # 游標那一行有沒有數學式：(Result.key, Found)，沒變就不重問 Word
 		self._ia2Docs = {}  # LibreOffice 視窗 → 文件元件
@@ -250,10 +257,14 @@ class Grabber:
 				job = self._jobs.pop(0)
 			try:
 				res = getattr(self, "_job_" + job[0])(*job[1:])
-			except Exception:
-				log.debug("job %s failed", job[0], exc_info=True)
+			except Exception as e:
+				# COMError 是常有的（視窗關了、程式忙碌）；別的是程式寫錯，一定要看得到
+				level = logging.DEBUG if isinstance(e, comtypes.COMError) else logging.ERROR
+				log.log(level, "job %s failed", job[0], exc_info=True)
 				res = Result("rects") if job[0] == "rects" else None
 			if res is not None:
+				if isinstance(res.text, str) and not res.math or res.kind == "caret":
+					res.spans = self._spans.get(res.text) or ()
 				self.onResult(res)
 
 	# ---- 輸入法候選字 ----
@@ -455,10 +466,11 @@ class Grabber:
 			caret.MoveEndpointByRange(ENDPOINT_END, caret, ENDPOINT_START)
 			line = caret.Clone()
 			line.ExpandToEnclosingUnit(unit)
-			text = line.GetText(-1) or ""
+			text = self._text(line) or ""
 			before = line.Clone()
 			before.MoveEndpointByRange(ENDPOINT_END, caret, ENDPOINT_START)
-			off = len(before.GetText(-1) or "")
+			raw = len(self._text(before, False) or "")
+			off = self._offsetIn(text, raw)
 			try:
 				rid = tuple(el.GetRuntimeId())
 			except Exception:
@@ -466,7 +478,7 @@ class Grabber:
 		except comtypes.COMError:
 			return res
 		res.text, res.caret = text, off
-		res.key = (rid, text, off)
+		res.key = (rid, text, off) if raw == off else (rid, text, off, raw)
 		if self.wantPara and processName(pid) not in TERMINALS:
 			res.para = self._paraOf(rid, caret)
 			res.composition = processName(pid) in COMPOSITION_READABLE
@@ -491,6 +503,8 @@ class Grabber:
 				word = caret.Clone()
 				word.ExpandToEnclosingUnit(UNIT_WORD)
 				res.word = word.GetText(100) or ""
+				if any(a <= off < b and isinstance(p, tuple) for a, b, p in self._spans.get(text, ())):
+					res.script = self._scriptChar(line, caret)
 			except comtypes.COMError:
 				pass
 		if self.wantRow:
@@ -498,12 +512,26 @@ class Grabber:
 				row = caret.Clone()
 				row.ExpandToEnclosingUnit(UNIT_LINE)
 				rects = res.caretRects or res.rects
-				res.row = row.GetText(-1) or "", rects[0][1] if rects else 0
+				res.row = self._text(row) or "", rects[0][1] if rects else 0
 				res.name = (el.CurrentName or "") if ctype == 50004 else ""
 			except comtypes.COMError:
 				pass
 		res.cur = ("uia", line, self._document(el), unit)
 		return res
+
+	def _offsetIn(self, text, raw):
+		"""原本的第 raw 個字，在 _text 給的 text 裡是第幾個字。"""
+		where = self._origin.get(text)
+		return superscript.offset(where, raw) if where else raw
+
+	@staticmethod
+	def _scriptChar(line, caret):
+		"""游標在上標、下標、化學式裡：(第幾個字, 那一個字怎麼念)。"""
+		c = caret.Clone()
+		c.ExpandToEnclosingUnit(UNIT_CHAR)
+		ch = c.GetText(1) or ""
+		level = "上標 " if c.GetAttributeValue(IS_SUPERSCRIPT) is True else "下標 " if c.GetAttributeValue(IS_SUBSCRIPT) is True else ""
+		return (c.CompareEndpoints(ENDPOINT_START, line, ENDPOINT_START), ch), level + NAMES.get(ch, ch)
 
 	# ---- IAccessible2（LibreOffice）----
 	def _ia2Of(self, el):
@@ -908,7 +936,7 @@ class Grabber:
 				if not rects and self._elsewhere(rng, y):
 					where = "far"
 				if where == "hit":
-					text = rng.GetText(-1)
+					text = self._text(rng)
 					if self._betterName(rng, el, x, y, text, res, host, unit):
 						return res
 					if _hasText(text):
@@ -994,7 +1022,7 @@ class Grabber:
 				for left, top, w, h in self._rects(line):
 					if top - 2 <= y < top + h + 2:
 						line.ExpandToEnclosingUnit(unit)
-						text = line.GetText(-1)
+						text = self._text(line)
 						if _hasText(text):
 							self.cur = ("uia", line, self._document(host), unit)
 							res.text, res.rects = text, self._rects(line)
@@ -1041,7 +1069,7 @@ class Grabber:
 		try:
 			para = rng.Clone()
 			para.ExpandToEnclosingUnit(UNIT_PARAGRAPH)
-			ptext = para.GetText(-1) or ""
+			ptext = self._text(para) or ""
 			if visible == 0 and 0 < _visible(ptext) <= 400:  # 只有佔位字元；短短一行字（段落最後一行）不換成整段
 				rects = self._rects(para)
 				if self._where(rects, x, y, self._hostRect(self._document(host))) == "hit":
@@ -1190,6 +1218,42 @@ class Grabber:
 			return name
 		return f"{name} {value}" if name else value
 
+	def _text(self, rng, whole=True):
+		"""範圍裡的字。Word 用「插入符號」插進來的字（Symbol 字型的負號、等號）UIA 會漏掉或給錯，從 Word 補回來。"""
+		text = rng.GetText(-1)
+		self._spans.pop(text, None)
+		try:
+			el = rng.GetEnclosingElement()
+			if not el or processName(el.CurrentProcessId) != "winword.exe":
+				return text
+			for _i in range(12):
+				hwnd = el.CurrentNativeWindowHandle
+				if hwnd:
+					break
+				el = self.uia.RawViewWalker.GetParentElement(el)
+				if not el:
+					return text
+			tp = el.GetCurrentPattern(TEXT_PATTERN)
+			if not hwnd or not tp:
+				return text
+			tp = tp.QueryInterface(self.UIA.IUIAutomationTextPattern)
+			line = wordmath.lineText(hwnd, tp, rng, text or "", whole)
+			if line is None:
+				line = wordmath.fillSymbols(hwnd, tp, rng, text) or "", []
+			got = wordmath.withScripts(hwnd, tp, rng, *line) if whole else None  # 量游標前面的字時不換，用 _offsetIn 對
+			line = got[:2] if got else line
+			if not line[1]:
+				return line[0]
+			if len(self._spans) > 60:
+				self._spans.clear()
+				self._origin.clear()
+			self._spans[line[0]] = line[1]
+			self._origin[line[0]] = got[2] if got else None
+			return line[0]
+		except Exception:  # Word 忙碌、受保護的檢視、註腳：照 UIA 給的
+			log.debug("cannot look for symbols", exc_info=True)
+			return text
+
 	def _textPattern(self, el):
 		"""el 或它往上第一個有 TextPattern 的（最多 15 層）。"""
 		UIA = self.UIA
@@ -1314,7 +1378,7 @@ class Grabber:
 				return Result("end", origin=origin)
 			if unit == UNIT_PARAGRAPH:
 				self._trimTail(line)
-			text = line.GetText(-1)
+			text = self._text(line)
 			if text.strip() and text.strip() != "￼":
 				break
 			r = line
@@ -1497,7 +1561,7 @@ class Grabber:
 			r2 = tp.RangeFromPoint(pt)
 			r2.ExpandToEnclosingUnit(unit)
 			# 結尾的換行、圖示不比：rng 可能已經去掉了（_trimTail）
-			return (r2.GetText(-1) or "").rstrip(TAIL) == (rng.GetText(-1) or "").rstrip(TAIL)
+			return (self._text(r2) or "").rstrip(TAIL) == (self._text(rng) or "").rstrip(TAIL)
 		except comtypes.COMError:
 			return False
 
@@ -1582,10 +1646,16 @@ class Grabber:
 		sel = sel.GetElement(0)
 		if sel.CompareEndpoints(ENDPOINT_START, sel, ENDPOINT_END) != 0:
 			return
-		i = autoread.rawIndex(line.GetText(-1) or "", view, off)
+		i = autoread.rawIndex(self._text(line) or "", view, off)
 		if i is None:
 			return
 		want = len(autoread.seen(view[:off]))
+		if self._spans.get(self._text(line) or ""):
+			r = self._inMathLine(line, want)
+			if r is None:
+				return
+			r.Select()
+			return True
 		r = line.Clone()
 		r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
 		if i:
@@ -1594,7 +1664,7 @@ class Grabber:
 			# Word 的欄位、數學式算字數的方法不一樣：量一下前面有幾個字，差多少再移多少
 			before = line.Clone()
 			before.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
-			d = want - len(autoread.seen(before.GetText(-1)))
+			d = want - len(autoread.seen(self._text(before)))
 			if d == 0:
 				break
 			if r.Move(UNIT_CHAR, d) == 0:
@@ -1604,6 +1674,31 @@ class Grabber:
 		r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
 		r.Select()
 		return True
+
+	def _inMathLine(self, line, want):
+		"""這一行前面有 want 個看得到的字的位置。數學式念成好幾個字，在文件裡卻算一個或很多個：用對半找的。"""
+		def at(n):
+			r = line.Clone()
+			r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
+			if n:
+				r.Move(UNIT_CHAR, n)
+				r.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
+			before = line.Clone()
+			before.MoveEndpointByRange(ENDPOINT_END, r, ENDPOINT_START)
+			past = r.CompareEndpoints(ENDPOINT_START, line, ENDPOINT_END) > 0
+			return r, 1 << 30 if past else len(autoread.seen(text[:self._offsetIn(text, len(self._text(before, False)))]))
+		text = self._text(line)
+		low, high = 0, 2048  # 不夠的話（很長的段落）下面會發現對不上，不移
+		while low < high:
+			mid = (low + high) // 2
+			if at(mid)[1] >= want:
+				high = mid
+			else:
+				low = mid + 1
+		r, n = at(low)
+		if n > want and low and not at(low - 1)[1]:
+			return at(0)[0]  # 自動編號後面就是數學式：編號不在文件的字裡，移到最前面
+		return r if n == want else None
 
 	def canMove(self):
 		"""目前這一行可以往前後移（文件裡的字；按鈕之類不行）。"""

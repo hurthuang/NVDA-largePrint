@@ -17,6 +17,7 @@ _MATH, _MATH_END = "\x03", "\x04"
 _BAR = re.compile(r"^[¯‾￣＿_－―─]+$")
 _ARC = re.compile(r"^[︵⌒⁀]+$")
 _ARROW = re.compile(r"^[－\-−―─]*[→⇀]$")
+_LINE = re.compile(r"^(?:↔|←[－\-−―─]*→)$")  # 直線 AB；vi-tools 還沒有（2027-01-01）
 _BLANK = re.compile(r"^[\s\u3000]*$")
 _DELIM = {"{": "\\{", "}": "\\}", "｛": "\\{", "｝": "\\}", "(": "(", ")": ")", "[": "[", "]": "]",
 	"|": "|", "<": "\\langle", ">": "\\rangle"}
@@ -117,12 +118,12 @@ class _Eq:
 			if len(keep) == 1 and len(alls) >= 2:  # \o\ac(　,\F(1,2))：空白疊字只是外框
 				return keep[0].strip()
 			if len(plain) == 2:
-				k = next((j for j, a in enumerate(plain) if _BAR.match(a) or _ARC.match(a) or _ARROW.match(a)), -1)
+				k = next((j for j, a in enumerate(plain) if _BAR.match(a) or _ARC.match(a) or _ARROW.match(a) or _LINE.match(a)), -1)
 				body = re.sub("[" + _DN + _DN_END + "]", "", plain[1 - k]) if k >= 0 else ""
 				if k >= 0 and body and re.match(r"^[A-Za-z0-9′'\s\x03\x04\x0e\x0f\x07\\{}^_]+$", body) and re.search(r"[A-Za-z0-9]", body):
 					self.tex = True
 					b = re.sub(r"\s+", "", _unmark(body)).replace("′", "'")
-					cmd = "\\overline{" if _BAR.match(plain[k]) else "\\overrightarrow{" if _ARROW.match(plain[k]) else "\\overset{\\frown}{"
+					cmd = "\\overline{" if _BAR.match(plain[k]) else "\\overrightarrow{" if _ARROW.match(plain[k]) else "\\overleftrightarrow{" if _LINE.match(plain[k]) else "\\overset{\\frown}{"
 					return cmd + b + "}"
 			return "".join(plain)
 		if n == "s":
@@ -178,7 +179,7 @@ def _lifted(a):
 	m = re.fullmatch(r"\s*" + _UP + "([^" + _UP_END + "]*)" + _UP_END + r"\s*", a)
 	if m:
 		t = m.group(1).strip()
-		if _BAR.match(t) or _ARC.match(t) or _ARROW.match(t):
+		if _BAR.match(t) or _ARC.match(t) or _ARROW.match(t) or _LINE.match(t):
 			return t
 	return a
 
@@ -189,6 +190,21 @@ def _delim(c, side):
 
 def toLatex(code):
 	"""EQ 欄位碼（可以含 SUP／SUB…SCRIPT_END 記號）→ LaTeX；不是算式（注音、圈號、只有字）回傳 None"""
+	out, isMath = _evaluate(code)
+	if not isMath:
+		return None
+	# 全形英數、運算符號換半形（＋ 留著；LaTeX 特殊字元 ＃＄％＆＼＾＿｛｜｝～ 不換）
+	return re.sub("[\uFF01\uFF02\uFF07-\uFF3B\uFF3D\uFF40-\uFF5A]", lambda m: chr(ord(m.group(0)) - 0xFEE0), _unmark(out))
+
+
+def toText(code):
+	"""不是算式的 EQ 欄位 → 看得到的字：題號 \\o(　,１.)、圈號 \\o\\ac(○,1) → ①；注音只留國字。算式回傳 None"""
+	out, isMath = _evaluate(code)
+	return None if isMath else _unmark(out).strip("\u3000 ")
+
+
+def _evaluate(code):
+	"""欄位碼 → (LaTeX 或文字, 是不是算式)"""
 	# Word 的欄位碼連裡面的欄位一起給（分子、分母各是一個 EQ 欄位）：\x13 欄位碼 \x14 結果 \x15；
 	# 結果丟掉、裡面的「EQ」拿掉，裡面的分數、根號就接在外層裡（vi-tools 讀 docx 是另外算好再放進去，結果一樣）
 	code = re.sub("\x14[^\x13\x14\x15]*(?=\x15)", "", code)
@@ -219,10 +235,7 @@ def toLatex(code):
 		return "\\begin{matrix}" + "\\\\".join(" & ".join(_unmark(c) for c in r.split(_COL)) for r in m.group(1).split(_ROW)) + "\\end{matrix}"
 	out = re.sub(_ROW + "([^" + _ARR_END + "]*)" + _ARR_END, matrix, out)
 	out = re.sub("[\x01\x02\x05-\x07\x0e-\x12]", "", out).strip()
-	if not e.tex:
-		return None
-	# 全形英數、運算符號換半形（＋ 留著；LaTeX 特殊字元 ＃＄％＆＼＾＿｛｜｝～ 不換）
-	return re.sub("[\uFF01\uFF02\uFF07-\uFF3B\uFF3D\uFF40-\uFF5A]", lambda m: chr(ord(m.group(0)) - 0xFEE0), _unmark(out))
+	return out, e.tex
 
 
 def toMathMl(latex):

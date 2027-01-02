@@ -9,21 +9,37 @@ import os
 import re
 import sys
 
+from core import mathtext
+
 log = logging.getLogger("largePrint.mathspeech")
 MATH_DIR = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "math")
 _mc = None  # None＝還沒載入、False＝載入失敗
 
 
-class MathText(str):
+class MathText(mathtext.MathText):
 	"""一個數學式：字是念法，mathml 是用來畫的。跟一般的一則字一樣放進紀錄。"""
-
-	def __new__(cls, speech, mathml):
-		self = super().__new__(cls, speech)
-		self.mathml = mathml
-		return self
 
 	def __getitem__(self, key):
 		return MathText(super().__getitem__(key), self.mathml)  # 從中間接著念也算數學式
+
+
+class MathLine(mathtext.MathLine):
+	"""文字夾數學式；切一段出來時，整個在那一段裡的數學式還是數學式。"""
+
+	def __getitem__(self, key):
+		s = str.__getitem__(self, key)
+		if not isinstance(key, slice) or key.step not in (None, 1):
+			return s
+		a, b, _step = key.indices(len(self))
+		return withMath(s, [(p - a, q - a, m) for p, q, m in self.spans if p >= a and q <= b])
+
+
+def withMath(text, spans):
+	"""spans：[(從第幾個字, 到第幾個字, MathML)]，那幾段是數學式的念法。"""
+	got = mathtext.make(str(text), spans)
+	if isinstance(got, mathtext.MathText):
+		return MathText(got, got.mathml)
+	return MathLine(got, got.spans) if isinstance(got, mathtext.MathLine) else got
 
 
 def _load():

@@ -33,7 +33,7 @@ async function draw(mathml, px, colour, maxW, maxH, script, stroke) {
 	const c = document.createElement("canvas");
 	c.width = w; c.height = h;
 	c.getContext("2d").drawImage(img, 0, 0, w, h);
-	return {png: c.toDataURL("image/png"), fit};
+	return {png: c.toDataURL("image/png"), fit, depth: (box[1] + box[3]) * px / 1000 * fit};
 }
 function go(id, ...a) {
 	draw(...a).then(

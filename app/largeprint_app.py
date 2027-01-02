@@ -28,9 +28,10 @@ import wx  # noqa: E402
 import wx.adv  # noqa: E402
 
 from core import frame as coreFrame  # noqa: E402
+from core import mathdraw  # noqa: E402
 from core import zhuyin  # noqa: E402
 from core.colours import parseColour  # noqa: E402
-from core.text import cleanText, locateCaret  # noqa: E402
+from core.text import cleanText  # noqa: E402
 
 import autoread  # noqa: E402
 import autostart  # noqa: E402
@@ -41,8 +42,8 @@ import ime
 import hotkeys  # noqa: E402
 import highlight  # noqa: E402
 import magnifier  # noqa: E402
-import mathdraw  # noqa: E402
-from mathspeech import MathText  # noqa: E402
+from core.mathtext import MathLine, spansOf  # noqa: E402
+from mathspeech import MATH_DIR, MathText, withMath  # noqa: E402
 import settingsdlg  # noqa: E402
 import charread  # noqa: E402
 import typeecho  # noqa: E402
@@ -298,7 +299,7 @@ class Controller(wx.Frame):
 		self._candSaved = None
 		self._candText = None
 		coreFrame.setHost(self)
-		self.painter = mathdraw.Painter(self._mathDrawn)
+		self.painter = mathdraw.Painter(self._mathDrawn, MATH_DIR)
 		self.frame = coreFrame.BigTextFrame(self, APP_NAME)
 		self.highlight = highlight.Highlight(self._highlightOptions, self._frameHwnd)
 		self.magnifier = magnifier.Magnifier(self._overlayHwnds)
@@ -418,8 +419,12 @@ class Controller(wx.Frame):
 			return None
 		return self.painter.picture(text.mathml, px, colour, maxW, maxH, self.settings["bold"])
 
+	def mathPictures(self, maths, px, colour, maxW, maxH):
+		"""一行裡的好幾個數學式（core.frame 叫的）。"""
+		return self.painter.pictures(maths, px, colour, maxW, maxH, self.settings["bold"])
+
 	def _mathDrawn(self):
-		if self.active and self.history and isinstance(self.currentView()[0], MathText):
+		if self.active and self.history and isinstance(self.currentView()[0], (MathText, MathLine)):
 			if self.frame.IsShown() or self._mathWaiting:
 				self._mathWaiting = False
 				self._refresh()
@@ -435,8 +440,18 @@ class Controller(wx.Frame):
 		if res.math:
 			self._mathRects = res.rects
 			return MathText(getattr(res, "speech", None) or res.text, res.math)
-		self._mathRects = None
-		return self._clean(res.text)
+		self._mathRects = res.rects if res.spans else None
+		text = self._clean(res.text)
+		if not res.spans:
+			return text
+		lead = len(self._cleanCaret(res.text, len(res.text))[0]) - len(text)  # _clean 去掉開頭的空白
+		return self._mathsIn(text, res, lead)
+
+	def _mathsIn(self, text, res, lead=0):
+		"""整理過的字裡，哪幾段是數學式。"""
+		def at(i):
+			return self._cleanCaret(res.text, i)[1] - lead
+		return withMath(text, [(at(a), at(b), m) for a, b, m in res.spans])
 
 	def _recentMouse(self):
 		if self._mode == "caret" and self._caretRects and not self._dodge:
@@ -910,10 +925,13 @@ class Controller(wx.Frame):
 			text, off = self._clean(res.text), None  # 按鈕、清單項目這類：只有名稱，沒有游標
 			if not text:
 				return
-		elif res.math:
+		elif res.math and not res.spans:
 			text, off = self._textOf(res), None  # 游標在數學式裡：顯示整個數學式
 		else:
 			text, off = self._cleanCaret(res.text, res.caret)
+			self._mathRects = res.rects if res.spans else None
+			if res.spans:
+				text = self._mathsIn(text, res)
 		if self._reading:
 			self._stopReading()
 		elif self.voice.speaking() and not self._echoing and not self._autoSpeaking:
@@ -1270,14 +1288,15 @@ class Controller(wx.Frame):
 			self.auto.focus(res.key, self._clean(res.text), now, active, self._moveKeyAt)
 		elif res.row is not None and now - self._candSeenAt > KEY_RECENT:  # 選字的方向鍵不算
 			before = self.auto.state()
-			self.auto.row(res.key[0], res.speech if res.math else self._clean(res.row[0]), res.row[1], now, self._lineKeyAt, res.name, active)
+			self.auto.row(res.key[0], self._clean(res.row[0]) or (res.speech if res.math else ""), res.row[1], now, self._lineKeyAt, res.name, active)
 			if self._autoSpeaking and self.auto.typedSince(before):
 				self._stopAuto()  # 開始打字：只有邊打邊念
 
 	def _charCaret(self, res):
 		"""按方向鍵移了游標：念游標所在的字。選字時不念。"""
 		now = time.monotonic()
-		self.chars.caret(res.key, res.text or "", res.caret, now, res.word, res.math, getattr(res, "speech", ""))
+		math, said = (res.math, getattr(res, "speech", "")) if res.math or not res.script else res.script
+		self.chars.caret(res.key, res.text or "", res.caret, now, res.word, math, said)
 		if now - self._candSeenAt < KEY_RECENT:
 			self.chars.cancel()
 
@@ -1293,9 +1312,12 @@ class Controller(wx.Frame):
 		self._autoSpeaking = True
 		self._capSpeaking = False
 		view = self.currentView()[0]
-		if isinstance(view, MathText) and text.endswith(view):
-			text = MathText(text, view.mathml)
 		start = autoread.startIn(view, text, self.auto.rowText(), self._caretOff if self._mode == "caret" else None)
+		if start is not None and isinstance(view, (MathText, MathLine)):  # 數學式的念法不換成英文語音
+			if isinstance(view, MathText):
+				text = MathText(text, view.mathml)
+			else:
+				text = withMath(text, [(a - start, b - start, m) for a, b, m in spansOf(view) if a >= start and b - start <= len(text)])
 		self.voice.speak(text, start or 0)
 		if start is None:
 			self.speakTimer.Stop()  # 大字顯示的是別的字：不要照這次的念法翻頁
@@ -1564,9 +1586,9 @@ class Controller(wx.Frame):
 			return
 		if pos is None or pos < 0 or self._manualPage or f.layoutText != text or f.pageCount < 2:
 			return
-		loc = locateCaret(text, f.lines, pos)
-		if loc and loc[0] // f.perPage > self.pageIndex:
-			self.pageIndex = loc[0] // f.perPage
+		loc = f.locate(pos)
+		if loc and f.pageOf(loc[0]) > self.pageIndex:
+			self.pageIndex = f.pageOf(loc[0])
 			self._refresh()
 
 	def _pageStart(self, page):
@@ -1575,11 +1597,11 @@ class Controller(wx.Frame):
 		text = self.currentView()[0]
 		if page <= 0 or f.layoutText != text or not f.lines:
 			return 0
-		target = page * f.perPage
+		target = f.pageStarts[min(page, len(f.pageStarts) - 1)]
 		lo, hi = 0, len(text)
 		while lo < hi:
 			mid = (lo + hi) // 2
-			loc = locateCaret(text, f.lines, mid)
+			loc = f.locate(mid)
 			if loc and loc[0] >= target:
 				hi = mid
 			else:

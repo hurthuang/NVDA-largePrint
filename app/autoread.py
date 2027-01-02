@@ -21,10 +21,16 @@ def shortTitle(title):
 
 
 def resumeAt(text, pos):
-	"""念到第 pos 個字停下來：再念時從那一小句的開頭開始。"""
+	"""念到第 pos 個字停下來：再念時從那一小句的開頭開始。數學式念法裡的逗號不算。"""
 	i = min(pos, len(text))
-	while i > 0 and text[i - 1] not in "，。；：！？、,;!?\n":
-		i -= 1
+	while i > 0:
+		at = next((a for a, b, _m in getattr(text, "spans", ()) if a < i <= b), None)
+		if at is not None:
+			i = at
+		elif text[i - 1] in "，。；：！？、,;!?\n":
+			break
+		else:
+			i -= 1
 	return i
 
 

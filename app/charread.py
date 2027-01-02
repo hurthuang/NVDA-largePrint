@@ -15,7 +15,7 @@ DELAY = 0.1  # 停這麼久才念（按住不放時每次都重算）
 WINDOW = 0.5  # 按鍵之後多久內游標動了才算是按鍵移動的
 _BREAK = "\r\n\v\f\x07"
 _HIDDEN = "\u200b\u200c\u200d\u2060\ufeff"
-_LATIN_WORD = re.compile(r"[A-Za-z0-9\u00c0-\u024f'’\-]+")
+_LATIN_WORD = re.compile(r"[A-Za-z0-9\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f'’\-]+")
 
 
 def charAt(text, off, word=None):
