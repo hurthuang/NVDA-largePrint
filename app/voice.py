@@ -11,6 +11,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import comtypes.client
 
+import language
 import saymath
 from core.mathtext import MathLine, isScript, spansOf
 from mathspeech import MathText
@@ -30,18 +31,11 @@ _ENGLISH = re.compile(f"[{_LATIN}](?:[{_LATIN}0-9 \\t'’.,;:?!()\"“”&/\\-]*
 # 真的英文單字：兩個字母以上、沒有跟數字連在一起。「(A) 15000」只有代號，不算英文句子，數字用中文念
 _WORD = re.compile(f"(?<![{_LATIN}0-9])[{_LATIN}]{{2,}}(?![{_LATIN}0-9])")
 _CODE = re.compile(f"[{_LATIN}][{_LATIN}0-9]*")
-_CJK = re.compile("[\u3040-\u30ff\u3100-\u312f\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]")
-
-
-def _isEnglish(text):
-	"""整句都是英文。只有 sin、cm、AB 這種算式裡的字不算。"""
-	return not _CJK.search(text) and any(
-		w.lower() not in saymath.MATH_WORDS and not (w.isupper() and len(w) <= 4) for w in _WORD.findall(text))
 
 
 def englishSpans(text):
 	"""要用英文語音念的部分 [(開始, 結束)]。"""
-	if _isEnglish(text):
+	if language.isEnglish(text):
 		return [(0, len(text))]  # 整句英文：數字也用英文念
 	out = []
 	for m in _ENGLISH.finditer(text):
@@ -54,27 +48,48 @@ def englishSpans(text):
 
 def sayable(text, spans=()):
 	"""數學符號換成念法（saymath.py）：回傳 (要念的字, 每個字對到原文第幾個字)；不用換是 (原文, None)。
-	整句英文交給英文語音，不插中文。"""
-	if _isEnglish(text):
-		return text, None
+	只換中文的部分：英文句子、中文裡夾的一段英文、別的語言都照原文。"""
 	try:
-		return saymath.rewrite(text, spans)
+		return saymath.rewrite(text, spans, language.foreign(language.mask(text, spans)))
 	except Exception:  # 規則寫錯也不能變成沒有聲音
 		log.exception("cannot rewrite symbols")
 		return text, None
 
 
-def mask(text, spans):
-	"""數學式的念法換成一樣長的國字：裡面的 x、y 不算英文。"""
-	for a, b in spans:
-		text = text[:a] + "國" * (b - a) + text[b:]
-	return text
+PITCH = 10  # 大寫字母提高多少（SAPI 的 -10～10）：10 大約高三成，跟 NVDA 預設的 30% 差不多
+_CAPITAL = re.compile(r"(?<=大寫 )[a-z](?![a-z])|(?<![A-Za-z])(?:[A-Z]+|Eigh)(?![A-Za-z])")  # Eigh：MathCAT 英文念的 A
+_LETTER = re.compile(r"(?:刪除 ?)?([A-Z])")
 
 
-def mixed(text, english, masked=None):
-	"""英文的部分換成 english 這個語音：回傳 (SAPI 的 XML, 每個 XML 字元對到原文第幾個字)；沒有英文是 (None, None)。"""
-	spans = englishSpans(masked or text)
-	if not spans:
+def capitalSpans(text, maths=()):
+	"""要提高音調的大寫字母 [(開始, 結束)]：數學式裡的，和單獨念一個字母時（方向鍵、邊打邊念）。文章裡的不算，跟 NVDA 一樣。"""
+	if isinstance(text, MathText):
+		maths = [(0, len(text))]
+	text = str(text)
+	m = _LETTER.fullmatch(text.strip())
+	if m and not maths:
+		at = text.rindex(m[1])
+		return [(at, at + 1)]
+	return [m.span() for a, b in maths for m in _CAPITAL.finditer(text, a, b)]
+
+
+def _xml(text, a, b, caps):
+	"""text[a:b] → [(XML, 原文第幾個字)]，caps 裡的提高音調。"""
+	out = []
+	begin, end = {x for x, _y in caps}, {y for _x, y in caps}
+	for i in range(a, b):
+		if i in begin:
+			out.append((f'<pitch absmiddle="{PITCH}">', i))
+		out.append((escape(text[i]), i))
+		if i + 1 in end:
+			out.append(("</pitch>", i))
+	return out
+
+
+def mixed(text, english, masked=None, caps=()):
+	"""英文的部分換成 english 這個語音（None＝不換）、caps 提高音調：回傳 (SAPI 的 XML, 每個 XML 字元對到原文第幾個字)；都沒有是 (None, None)。"""
+	spans = englishSpans(masked or text) if english else []
+	if not spans and not caps:
 		return None, None
 	out, where = [], []
 
@@ -84,12 +99,12 @@ def mixed(text, english, masked=None):
 
 	pos = 0
 	for a, b in spans + [(len(text), len(text))]:
-		for i in range(pos, a):
-			add(escape(text[i]), i)
+		for x, i in _xml(text, pos, a, caps):
+			add(x, i)
 		if b > a:
 			add(f"<voice required={quoteattr('Name=' + english)}>", a)
-			for i in range(a, b):
-				add(escape(text[i]), i)
+			for x, i in _xml(text, a, b, caps):
+				add(x, i)
 			add("</voice>", b - 1)
 		pos = b
 	return "".join(out), where
@@ -127,8 +142,9 @@ class Voice:
 		self._where = None  # 念的是 XML 時：每個字元對到原文第幾個字
 		self._main = self._englishTok = None  # 選的語音、念英文的語音
 		self._split = False  # 有 OneCore 語音：不能在 XML 裡換語音，中英文切成一段一段念
-		self._streams = {}  # 切開念時：SAPI 的第幾段 -> (從原文第幾個字開始, 幾個字)
+		self._streams = {}  # 切開念時：SAPI 的第幾段 -> (從原文第幾個字開始, 幾個字, XML 的對照)
 		self._mouthStream = 0  # 最後一次看到嘴形是第幾段
+		self.pitch = True  # 大寫字母提高音調：設定 capsPitch
 		self.base = 0  # 這次念的字是從原文第幾個字開始
 		try:
 			self._v = comtypes.client.CreateObject("SAPI.SpVoice")
@@ -201,7 +217,7 @@ class Voice:
 			return
 		self.base = base
 		self._said = None
-		masked = None
+		masked, maths = None, ()
 		if not isinstance(text, MathText):
 			spans = [(a, b) for a, b, _m in spansOf(text)] if isinstance(text, MathLine) else []
 			maths = [(a, b) for a, b, m in spansOf(text) if not isScript(m)] if spans else ()
@@ -209,34 +225,41 @@ class Voice:
 			if spans and self._said:  # 換過字，位置跟著換
 				spans = [(bisect.bisect_left(self._said, a), bisect.bisect_left(self._said, b)) for a, b in spans]
 			if spans:
-				masked = mask(text, spans)
+				masked = language.mask(text, spans)
+			if maths and self._said:
+				maths = [(bisect.bisect_left(self._said, a), bisect.bisect_left(self._said, b)) for a, b in maths]
+		caps = capitalSpans(text, maths) if self.pitch else []
 		self._text, self._at, self._mouth, self._quiet = text, time.monotonic(), False, 0
 		self._streams, self._mouthStream = {}, 0
 		if isinstance(text, MathText):
-			# 數學式：全部用同一個語音念，x、y 不換成英文語音（一直換會斷斷續續）
-			self._where = None
-			self._v.Voice = self._main
-			self._v.Speak(str(text), SVSF_ASYNC | SVSF_PURGE | SVSF_IS_NOT_XML)
+			# 數學式：全部用同一個語音念，x、y 不換成英文語音（一直換會斷斷續續）；英文句子裡的念英文，用英文語音
+			xml, self._where = mixed(str(text), None, None, caps)
+			self._v.Voice = self._englishTok if self._englishTok is not None and language.isEnglish(str(text)) else self._main
+			self._v.Speak(xml or str(text), SVSF_ASYNC | SVSF_PURGE | (SVSF_IS_XML if xml else SVSF_IS_NOT_XML))
 			return
 		if self._split:
 			self._where = None
-			self._speakParts(text, masked)
+			self._speakParts(text, masked, caps)
 			return
-		xml, self._where = mixed(text, self._english, masked) if self._english else (None, None)
+		xml, self._where = mixed(text, self._english, masked, caps)
 		self._v.Speak(xml or text, SVSF_ASYNC | SVSF_PURGE | (SVSF_IS_XML if xml else SVSF_IS_NOT_XML))
 
-	def _speakParts(self, text, masked=None):
-		flags = SVSF_ASYNC | SVSF_PURGE | SVSF_IS_NOT_XML
+	def _speakParts(self, text, masked=None, caps=()):
+		flags = SVSF_ASYNC | SVSF_PURGE
 		for isEnglish, a, b in parts(text, masked) or [(False, 0, len(text))]:
 			self._v.Voice = self._englishTok if isEnglish else self._main
-			self._streams[self._v.Speak(text[a:b], flags)] = (a, b - a)
-			flags = SVSF_ASYNC | SVSF_IS_NOT_XML
+			xml, where = mixed(text[a:b], None, None, [(x - a, y - a) for x, y in caps if x >= a and y <= b])
+			n = self._v.Speak(xml or text[a:b], flags | (SVSF_IS_XML if xml else SVSF_IS_NOT_XML))
+			self._streams[n] = (a, b - a, where)
+			flags = SVSF_ASYNC
 
 	def _wordAt(self, s):
 		"""念到 self._text 的第幾個字。"""
 		p = s.InputWordPosition
 		if self._streams:
-			start, n = self._streams.get(s.CurrentStreamNumber, (0, 0))
+			start, n, where = self._streams.get(s.CurrentStreamNumber, (0, 0, None))
+			if where:
+				return start + where[min(p, len(where) - 1)]
 			return start + (p if p < n else 0)  # 剛換段時還是上一段的位置
 		return self._where[min(p, len(self._where) - 1)] if self._where else p
 

@@ -3,10 +3,13 @@
 # 為什麼要換（2027-01-02 實測，雅婷、Hanhan、志威三個語音都一樣）：
 # * 5－3 念「五橫線三」，x－y、a＜b 的符號不出聲，x＜3 念「表情符號 愛心」，3：10 念「三點十分」，5×3 念「五三」
 # * ①②③、ⅠⅡ、⁴、′、｜ 完全不出聲
+# 只有中文的規則，只在中文裡作用：哪些是別的語言由 language.py 判斷。
 # 同一個符號在日期、電話、題號、名稱裡不是算式，所以看前後的字決定；看不出來的照原文，讓語音自己處理。
 
 import re
 import unicodedata
+
+from language import FORMULA as _FORMULA, MATH_WORDS
 
 MINUS = "-－−﹣–"
 PLUS = "＋+﹢"
@@ -23,11 +26,12 @@ _SPACE = " \t\u3000\u00a0\u2002\u2003\u2005\u2009"
 
 # 不管前後是什麼，念法都一樣的
 ALWAYS = {
-	"≦": "小於等於", "≧": "大於等於", "⩽": "小於等於", "⩾": "大於等於", "≮": "不小於", "≯": "不大於",
+	"≤": "小於或等於", "≥": "大於或等於", "≦": "小於或等於", "≧": "大於或等於", "⩽": "小於或等於", "⩾": "大於或等於",  # 用語照課程手冊
+	"≮": "不小於", "≯": "不大於",
 	"≒": "約等於", "≈": "約等於", "≅": "全等於", "∽": "相似於", "∝": "正比於", "∠": "角", "⊥": "垂直", "∥": "平行",
 	"∴": "所以", "∵": "因為", "√": "根號", "∞": "無限大", "∈": "屬於", "∉": "不屬於", "∩": "交集", "∪": "聯集",
 	"⊂": "包含於", "⊆": "包含於", "⊃": "包含", "⊇": "包含", "∑": "總和", "∏": "連乘", "∫": "積分", "∬": "雙重積分", "∮": "環積分",
-	"∂": "偏微分", "∇": "梯度", "∀": "對所有", "∃": "存在", "♂": "雄性", "♀": "雌性", "∅": "空集合", "∓": "負正", "⌒": "弧", "﹦": "等於",
+	"∂": "偏微分", "∇": "梯度", "∀": "對所有", "∃": "存在", "♂": "雄性", "♀": "雌性", "∅": "空集合", "⌒": "弧", "﹦": "等於",
 }
 GREEK = dict(zip("αβγδεθλμπρσφϕψω", "alpha beta gamma delta epsilon theta lambda mu pi rho sigma phi phi psi omega".split()))
 GREEK.update(zip("ηντκχξζ", "eta nu tau kappa chi xi zeta".split()))
@@ -35,15 +39,19 @@ GREEK.update(zip("ΓΔΘΛΠΣΦΨΩ", "gamma delta theta lambda pi sigma phi ps
 _UP = dict(zip("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿᵃᵇᵏᵐᵖˣʸ", "0123456789+-nabkmpxy"))
 _DOWN = dict(zip("₀₁₂₃₄₅₆₇₈₉ₐₑₒₓₖₘₙᵢⱼ", "0123456789aeoxkmnij"))
 # cm² 念平方公分
-_AREA = {"mm": "公釐", "cm": "公分", "dm": "公寸", "m": "公尺", "km": "公里"}
+_AREA = {"mm": "毫米", "cm": "公分", "dm": "公寸", "m": "公尺", "km": "公里"}
 _MICRO = {"m": "微米", "g": "微克", "L": "微升", "s": "微秒"}
-_FORMULA = re.compile("(?:H|C|N|O|F|Na|Mg|Al|Si|P|S|Cl|K|Ca|Cr|Mn|Fe|Cu|Zn|Br|Ag|I|Ba|Hg|Pb)+")
+
+# 5 m/s、0.3公克／立方公分：斜線念「每」。公里／公尺這種並列的單位，前面沒有數字就不算
+_PER_LEFT = re.compile(r"(?:\d\s*(?:[kmc]?m|[km]?g|k?gw|m?L|[kM]?J|N|k?cal|[mk]?V|C|mol|W|公[克斤分尺里升]|毫升|[卡克元度秒字]|大卡|焦耳|牛頓|伏特|庫侖|莫耳)|[公毫][克斤分尺里升]|[卡克元]|大卡|焦耳|牛頓|公[克斤]重|k?gw)\s*$")
+_PER_RIGHT = re.compile(r"\s*(?:(?:[平立]方)?(?:c|d|k)?m(?![A-Za-z])|(?:s|hr?|min|m?L|k?g|mol|[AC])(?![A-Za-z])|[平立]方公[分尺里寸]|秒|小時|分鐘?(?![之數])|時(?![間候])|公[升斤克]|毫升|[克人天日次個℃]|度|莫耳|安培|庫侖)")
+_RANGE_END = re.compile("(?:[甲乙丙丁戊己庚辛一二三四五六七八九十]|[年月日點時分週周題頁章課]|年級|[A-Za-z]{1,3}\\d+|[(（][A-Z0-9][)）])$")
+_RANGE_START = re.compile("(?:[甲乙丙丁戊己庚辛](?=[都的是中等為共各兩三四五]|[^\u3400-\u9fff]|$)|[一二三四五六七八九十]{1,3}(?:年級|[年月日題頁章課]|(?![\u3400-\u9fff]))|\\d|上午|下午|晚上|中午|凌晨|隔天|[週周]|星期|第|[A-Za-z]{1,3}\\d|[(（][A-Z0-9][)）])")
+_ADDRESS = re.compile(r"網址|https?|www\.|路徑|資料夾|磁碟|帳號|密碼|[A-Za-z]:[\\/]")
 
 _LATIN = "A-Za-z"
 _OPERATOR = re.compile("[=＝+＋×÷<>＜＞≤≥≦≧≠√^±²³⁴]|的平方|次方|計算|化簡|是多少|等於")
 _SEGMENT = re.compile("[，。；;？?！!、\n\r\v\f\x07\t]|[(（][A-Ea-e1-9甲乙丙丁戊][)）]")
-# 算式裡常見的字，不算英文單字
-MATH_WORDS = frozenset("sin cos tan cot sec csc log ln lim max min mod gcd lcm cm mm km nm kg mg ml cc dm hr sec min".split())
 _RANGE_UNIT = re.compile(r"\s*(?:題|頁|名|人|次|年|月|日|歲|元|天|週|周|小時|分鐘|秒|公分|公尺|公里|公斤|公克|分貝|樓|格|個|度|℃|°|%|％|cm|mm|km|kg|m\b|g\b)")
 _SECTION = re.compile(r"\s*(?:節|章|課|單元|列|欄|冊|班|號|樓|圖|表|教室|附近|課本|習作|隨堂|習題|例題)")
 _BEFORE_NO = re.compile(r"(?:第|圖|表|§|單元|章|節|課本|習題|例題|範圍[:：]|頁|[Pp]\.?)\s*$")
@@ -74,7 +82,7 @@ class _Line:
 	def __init__(self, text, spans):
 		for a, b in spans:
 			text = text[:a] + MATH * (b - a) + text[b:]
-		self.t = text
+		self.t = text.replace("\uf02d", "−").replace("\uf02b", "＋")  # Symbol 字型的減、加
 		self.ends = ()  # 絕對值結束的位置
 
 	def prev(self, i):
@@ -185,6 +193,12 @@ def _hyphen(ln, i):
 	return half and not _OPERATOR.search(ln.segment(i))  # 半形的 5-3：同一句有別的運算符號才算減
 
 
+def _per(t, i):
+	"""t[:i] 最後是「卡／公克」這種單位。"""
+	m = re.search("[/／]([^/／]{1,5})$", t[:i])
+	return bool(m and _PER_LEFT.search(t[:m.start()]) and _PER_RIGHT.fullmatch(m[1]))
+
+
 def _minus(ln, i):
 	t = ln.t
 	m = re.match(r"-(\d{1,2})(?![\d.])", t[i:])
@@ -196,6 +210,8 @@ def _minus(ln, i):
 		return None  # ->、--
 	left, right = ln.left(i), ln.right(i)
 	j, k = ln.prev(i), ln.next(i)
+	if k >= 0 and t[k] in "℃°" and _per(t, j + 1):
+		return " "  # 卡／公克－℃
 	if not right:
 		if t[i] in "－−" and i and (_latin(t[i - 1]) or t[i - 1].isdigit()) and re.search("[A-Z][a-z]?[0-9]*$", t[:i]):
 			return "負"  # 離子：Cl－、NO3－
@@ -265,6 +281,8 @@ def _colon(ln, i):
 	j, k = ln.prev(i), ln.next(i)
 	if j < 0 or k < 0:
 		return None
+	if (_latin(t[j]) or _latin(t[k])) and _ADDRESS.search(t):
+		return None
 	if t[j] in _NAMES and t[k] in _NAMES and re.match(r"[" + _SPACE + "]*[=＝:：]", t[k + 1:]):
 		return "比"  # 甲：乙＝3：2
 	if not ln.left(i) or not ln.right(i) or _cjk(t[j]) and not _NOUN.search(t[max(0, j - 3):j + 1]):
@@ -287,7 +305,7 @@ def _compare(ln, i, said):
 	t = ln.t
 	c, after = t[i], t[i + 1:i + 2]
 	if after in ("=", "＝"):
-		return said + "等於", 2
+		return said + "或等於", 2
 	if after in tuple(LESS + MORE + MINUS) and not (after in tuple(MINUS) and ln.right(i + 1) and ln.prev(i) >= 0) or t[i - 1:i] in tuple(LESS + MORE + MINUS + "=＝"):
 		return None, 1  # <-、<>、=>、>>
 	j, k = ln.prev(i), ln.next(i)
@@ -338,7 +356,26 @@ def _wave(ln, i):
 	if (t[j].isdigit() or t[j] in "%％℃°" or _UNIT_BEFORE.search(t[max(0, j - 7):j + 1])
 			or re.search(r"\d\s*(?:cm|mm|km|kg|m|g)$", t[:j + 1])) and (t[k].isdigit() or t[k] in MINUS + "§"):
 		return "到"
+	if _RANGE_END.search(t[max(0, j - 5):j + 1]) and _RANGE_START.match(t, k):
+		return "到"  # 甲~丁、12點～下午4點、CH1~CH3
 	return None
+
+
+def _wideDot(ln, i):
+	"""2x．3x、kgw．m 的全形點是乘；1．△ABC、A．甲 是題號、選項。"""
+	t = ln.t
+	a, b = t[i - 1:i], t[i + 1:i + 2]
+	if not a or not b or ln.marker(i - 1) or a in CLOSE and re.search("[,，][^()（）]*.$", t[max(0, i - 15):i]):  # (1,2)．(3,4) 是內積
+		return False
+	run = ln.run(i - 1) if _latin(a) else ""
+	return (bool(run) and (run[-1].islower() and run != "p" or re.fullmatch("[A-Z]{2}", run) and re.match("[A-Z]{2}(?![A-Za-z])", t[i + 1:])) or a in CLOSE) and (_latin(b) or b.isdigit() or b in "(（")
+
+
+def _star(ln, i):
+	"""5*3、x*y：緊接在兩個數中間的。"""
+	t = ln.t
+	a, b = t[i - 1:i], t[i + 1:i + 2]
+	return bool(a and b) and (a.isdigit() or _latin(a) and len(ln.run(i - 1)) == 1 or a in CLOSE) and (b.isdigit() or _latin(b) and len(ln.run(i + 1)) == 1 or b in "(（")
 
 
 def _operatorNear(ln, a, b):
@@ -384,9 +421,18 @@ def _bars(t):
 				stack.pop()  # 國文｜數學｜自然：不是一層包一層
 			if ln.right(i) or _cjk(t[i + 1:i + 2] or " ") or k >= 0 and t[k] in MINUS:
 				stack.append(i)
+	ends = {b for _a, b, _n in pairs}
 	for a, b, nested in pairs:
-		out[a] = "絕對值 "
-		out[b] = " 絕對值結束，" if nested else "，"
+		# 課程手冊：|a| 唸為 a 的絕對值。裡面不只一個數的（｜a－b｜）、前面是負號或係數的，聽不出從哪裡開始，把頭尾念出來
+		j = ln.prev(a)
+		inside = t[a + 1:b].strip(_SPACE)
+		long = re.search("[+＋=＝×÷%s%s%s%s]" % (re.escape(MINUS), LESS, MORE, BAR), inside[1:])
+		if nested or long or j >= 0 and (t[j] in MINUS and ln.prev(j) not in ends or t[j].isalnum() and not _cjk(t[j])):
+			out[a], out[b] = "絕對值開始 ", " 絕對值結束，"
+		else:
+			k = ln.next(b)
+			out[a] = " " if a and t[a - 1].isalnum() and not _cjk(t[a - 1]) else ""
+			out[b] = " 的絕對值" + ("，" if k >= 0 and (t[k] in BAR + OPEN or t[k].isalnum() and not _cjk(t[k]) and t[k] not in _UP) else "")
 	return out
 
 
@@ -412,25 +458,49 @@ def _power(s):
 	return " 的 " + s.replace("-", "負 ").replace("+", "") + " 次方"
 
 
-def rewrite(text, spans=()):
-	"""回傳 (要念的字, 每個字對到原文第幾個字)；不用換是 (原文, None)。spans：數學式 [(開始, 結束)]，裡面不動。"""
+def rewrite(text, spans=(), keep=()):
+	"""回傳 (要念的字, 每個字對到原文第幾個字)；不用換是 (原文, None)。spans：數學式 [(開始, 結束)]，裡面不動。
+	keep：不是中文的部分 [(開始, 結束)]，照原文。"""
 	ln = _Line(text, spans)
 	t = ln.t
 	bars = _bars(t) if any(c in t for c in BAR) else {}
-	ln.ends = {i for i, x in bars.items() if x.endswith("，")}
+	ln.ends = {i for i, x in bars.items() if "的絕對值" in x or "結束" in x}
 	got, i = [], 0  # [(開始, 結束, 念法)]
+	skip = {a: b for a, b in keep}
 	while i < len(t):
+		if skip.get(i, i) > i:
+			i = skip[i]
+			continue
 		c, n, said = t[i], 1, None
 		if c == MATH or c.isspace() or _cjk(c) or c.isascii() and c.isalnum():
 			i += 1
 			continue
-		if c in ALWAYS:
+		if c in "±∓":
+			said = ("加減" if c == "±" else "減加") if ln.left(i) and ln.right(i) else "正負" if c == "±" else "負正"
+		elif c in ALWAYS:
 			said = ALWAYS[c]
 		elif c in ARROWS:
 			if _between(ln, i, i) or c in "⇒⟹" and ln.next(i) >= 0 or c in "↑↓" and ln.prev(i) >= 0 and t[ln.prev(i)] not in "↑↓←→":
 				said = ARROWS[c]
 		elif c in "=＝" and t[i + 1:i + 2] in (">", "＞") and t[i - 1:i] not in tuple("=＝<＜") and t[i + 2:i + 3] not in tuple("=＞>") and ln.next(i + 1) >= 0:
 			said, n = "推得", 2
+		elif c in "=＝" and t[i + 1:i + 2] in tuple(WAVE) and re.match(r"\s*[△∆Δ∠]", t[i + 2:]):
+			said, n = "全等於", 2
+		elif c in "/／":
+			said = "每" if _PER_LEFT.search(t[:i]) and _PER_RIGHT.match(t, i + 1) and not _ADDRESS.search(t) else None
+			m = said and re.match(r"\s*(hr?|min|s)(²?)(?![A-Za-z])", t[i + 1:])
+			if m:  # 5 m/s：每秒
+				said, n = "每" + ("平方" if m[2] else "") + {"s": "秒", "m": "分鐘", "h": "小時"}[m[1][0]], 1 + len(m[0])
+		elif c == "．":
+			said = "乘" if _wideDot(ln, i) else None
+		elif c in "*＊":
+			said = "乘" if _star(ln, i) else None
+		elif c == "^":
+			m = re.match(r"\^(-?\d+|[a-z](?![A-Za-z]))", t[i:])
+			if m and i and (t[i - 1].isdigit() or _latin(t[i - 1]) or t[i - 1] in CLOSE):
+				said, n = " 的平方" if m[1] == "2" else " 的 " + m[1].replace("-", "負 ") + " 次方", len(m[0])
+		elif c == "○" and re.match(r"\d{1,2}(?!\d)", t[i + 1:i + 4]) and not (i and (t[i - 1].isdigit() or t[i - 1] in "+＋×÷=＝" + MINUS)):
+			said = ""  # ○1 是拆開打的 ①，語音會念成 01
 		elif c == "≡" and _between(ln, i, i):
 			j, k = ln.prev(i), ln.next(i)
 			if re.search("[CN]$", t[:j + 1]) and re.match("[CNR]", t[k:]) and len(ln.run(k)) < 3:
@@ -465,8 +535,10 @@ def rewrite(text, spans=()):
 		elif c in BAR:
 			said = bars.get(i)
 		elif c in BLANK:
-			if _blank(ln, i):
+			if _blank(ln, i) and not re.match("[A-Z]{4}(?![A-Za-z])", t[i + 1:]):
 				said = "方框"
+			elif re.match("[A-Z]{4}(?![A-Za-z])", t[i + 1:]):
+				said = "四邊形"  # □ABCD
 		elif c in "∆Δ" and re.match("[A-Z](?![A-Z])", t[i + 1:i + 3]):
 			said = "delta"  # ΔH、ΔT
 		elif c in "△∆Δ" and re.match(r"\s?[A-Z]", t[i + 1:i + 3]):
@@ -489,7 +561,7 @@ def rewrite(text, spans=()):
 				said = "雙撇" if c == "″" else "撇"
 		elif c == "Ω" and re.search(r"\d\s?[kKM]?$", t[:i]) or c == "\u2126":
 			said = "歐姆"
-		elif c == "\uf0b0" and t[i - 1:i].isdigit():
+		elif c == "\uf0b0" and i and (t[i - 1].isdigit() or t[i - 1] in CLOSE):
 			said = "度"  # Symbol 字型的 °
 		elif c in GREEK:
 			a = b = i
@@ -519,7 +591,7 @@ def rewrite(text, spans=()):
 			said = _number(c)
 			if said and _number(t[i + 1:i + 2] or " "):
 				said += "、"  # ①② 不要變成十二
-		if said:
+		if said is not None:
 			got.append((i, i + n, said))
 		i += n
 	if not got:
@@ -528,9 +600,9 @@ def rewrite(text, spans=()):
 	for a, b, said in got:
 		out.append(text[pos:a])
 		where.extend(range(pos, a))
-		if said[0].isascii() and said[0].isalnum() and a and (text[a - 1].isascii() and text[a - 1].isalnum() or text[a - 1] in GREEK):
+		if said and said[0].isascii() and said[0].isalnum() and a and (text[a - 1].isascii() and text[a - 1].isalnum() or text[a - 1] in GREEK):
 			said = " " + said  # alpha、1 前後不要跟別的字母、數字黏在一起
-		if said[-1].isascii() and said[-1].isalnum() and text[b:b + 1].isascii() and text[b:b + 1].isalnum():
+		if said and said[-1].isascii() and said[-1].isalnum() and text[b:b + 1].isascii() and text[b:b + 1].isalnum():
 			said += " "
 		out.append(said)
 		where.extend([a] * len(said))

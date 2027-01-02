@@ -18,6 +18,7 @@ COMMANDS = [
 	("typeEcho", "邊打邊念開／關", ["Ctrl+Alt+E"]),
 	("echoSymbols", "念／不念組字（注音、倉頡字根）", []),
 	("echoLetters", "念／不念英文字母", []),
+	("mathCaps", "數學式的「大寫」：自動／一律念／一律不念", []),
 	("caretChar", "上下左右鍵念游標所在的字：開／關", []),
 	("unit", "一行／整段", ["Ctrl+Alt+P"]),
 	("zhuyin", "注音開／關", ["Ctrl+Alt+B"]),

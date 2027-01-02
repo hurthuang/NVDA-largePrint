@@ -11,6 +11,7 @@ import ctypes
 import autostart
 import hotkeys
 import voice
+from mathspeech import CAPITALS
 from version import VERSION
 
 HIGHLIGHT_COLOURS = [
@@ -324,6 +325,11 @@ class SettingsDialog(wx.Dialog):
 		self.voiceEn = h.addLabeledControl("英文語音(&E)：", wx.Choice, choices=names)
 		self.voiceEn.SetSelection(self.voicesEn.index(c["voiceEnglish"]))
 		self.rate = h.addLabeledControl("語速（-10 最慢，0 正常，10 最快）(&Y)：", wx.SpinCtrl, min=-10, max=10, initial=c["rate"])
+		self.mathCaps = h.addLabeledControl("數學式的大寫字母要不要念「大寫」(&D)：", wx.Choice,
+			choices=["自動：連在一起的（AB、ABC）和化學式不念", "一律念", "一律不念"])
+		self.mathCaps.SetSelection(CAPITALS.index(c["mathCaps"]))
+		self.capsPitch = h.addItem(wx.CheckBox(h.parent, label="大寫字母提高音調（數學式，和單獨念一個字母時）(&P)"))
+		self.capsPitch.SetValue(c["capsPitch"])
 		self.stopCaret = h.addItem(wx.CheckBox(h.parent, label="按 Ctrl 停止朗讀時，文字游標移到念到的地方(&M)"))
 		self.stopCaret.SetValue(c["stopCaret"])
 		self.endCaret = h.addItem(wx.CheckBox(h.parent, label="用 [ ] 換行、翻頁，念完時文字游標移到最後面(&K)"))
@@ -607,6 +613,8 @@ class SettingsDialog(wx.Dialog):
 		c["voice"] = self.voices[self.voice.GetSelection()]
 		c["voiceEnglish"] = self.voicesEn[self.voiceEn.GetSelection()]
 		c["rate"] = self.rate.GetValue()
+		c["mathCaps"] = CAPITALS[self.mathCaps.GetSelection()]
+		c["capsPitch"] = self.capsPitch.GetValue()
 		c["stopCaret"] = self.stopCaret.GetValue()
 		c["endCaret"] = self.endCaret.GetValue()
 		for key, box in self.echo.items():

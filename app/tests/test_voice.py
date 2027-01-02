@@ -9,7 +9,9 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "globalPlugins", "largePrint"))
 from mathspeech import MathLine, MathText, withMath  # noqa: E402
-from voice import mask, mixed, parts, sayable  # noqa: E402
+from language import mask  # noqa: E402
+import voice  # noqa: E402
+from voice import mixed, parts, sayable  # noqa: E402
 
 
 def english(text):
@@ -29,7 +31,7 @@ class Sayable(unittest.TestCase):
 		for text, said in (
 			("(A) (−12,10)　選", "(A) (負12,10)　選"),
 			("△ABC中，∠CAB = θ", "三角形ABC中，角CAB = theta"),
-			("− 2 ≤ α ≤ 2，求", "負 2 ≤ alpha ≤ 2，求"),
+			("− 2 ≤ α ≤ 2，求", "負 2 小於或等於 alpha 小於或等於 2，求"),
 			("2πr 是圓周", "2 pi r 是圓周"),
 			("x−2", "x減2"),
 		):
@@ -63,6 +65,28 @@ class Math(unittest.TestCase):
 		self.assertEqual(t[2:].spans, [(0, 6, "<math/>")])
 		self.assertEqual(type(t[4:]), str)
 		self.assertIsInstance(withMath("x 分之 y", [(0, 6, "<math/>")]), MathText)
+
+
+class Capitals(unittest.TestCase):
+	def at(self, text, maths=()):
+		return [str(text)[a:b] for a, b in voice.capitalSpans(text, maths)]
+
+	def test_where(self):
+		self.assertEqual(self.at(MathText("三角形，A B C", "<math/>")), ["A", "B", "C"])
+		self.assertEqual(self.at(MathText("角 大寫 a 等於 a", "<math/>")), ["a"])
+		self.assertEqual(self.at(MathText("N a，C l", "<math/>")), ["N", "C"])
+		self.assertEqual(self.at("A"), ["A"])
+		self.assertEqual(self.at("a"), [])
+		self.assertEqual(self.at("Apple 和 AB"), [])  # 文章不變調
+		self.assertEqual(self.at("AB 是 A B 長", [(5, 8)]), ["A", "B"])
+
+	def test_xml(self):
+		xml, where = voice.mixed("角 A＜b", None, None, [(2, 3)])
+		self.assertEqual(xml, '角 <pitch absmiddle="10">A</pitch>＜b')
+		self.assertEqual(len(xml), len(where))
+		self.assertEqual(where[xml.index("A<")], 2)
+		self.assertEqual(where[-1], 4)
+		self.assertEqual(voice.mixed("沒有", None, None, []), (None, None))
 
 
 class Mixed(unittest.TestCase):

@@ -407,7 +407,7 @@ class Grabber:
 		found = self._mathAt[1]
 		if found is not None:
 			# text 照原本的（邊打邊念、比較有沒有變要用），念法另外放
-			res.math, res.speech = found.mathml, mathspeech.speech(found.mathml) or "數學式"
+			res.math, res.speech = found.mathml, mathspeech.speech(found.mathml, found.lang) or "數學式"
 			if found.rects:
 				res.rects, res.caretRects = found.rects, []
 		return res
@@ -832,7 +832,7 @@ class Grabber:
 	def _useMath(self, res, found):
 		"""res 換成這個數學式：念法、MathML、整個數學式的位置。"""
 		res.math = found.mathml
-		res.text = mathspeech.speech(found.mathml) or "數學式"
+		res.text = mathspeech.speech(found.mathml, found.lang) or "數學式"
 		res.rects = found.rects
 		return res
 

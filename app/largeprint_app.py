@@ -43,6 +43,7 @@ import hotkeys  # noqa: E402
 import highlight  # noqa: E402
 import magnifier  # noqa: E402
 from core.mathtext import MathLine, spansOf  # noqa: E402
+import mathspeech  # noqa: E402
 from mathspeech import MATH_DIR, MathText, withMath  # noqa: E402
 import settingsdlg  # noqa: E402
 import charread  # noqa: E402
@@ -98,6 +99,8 @@ DEFAULTS = {
 	"autoRead": False,  # 自動朗讀：滑鼠指到、鍵盤移到的念出來
 	"autoReadMs": 500,  # 滑鼠停多久才念（毫秒）
 	"capSpeak": False,  # 滑鼠停在 YouTube、Netflix 字幕上時念出來
+	"capsPitch": True,  # 大寫字母提高音調（數學式、單獨念一個字母時），跟 NVDA 預設一樣
+	"mathCaps": "never",  # 數學式的大寫字母念「大寫」：auto 連續的和化學式不念、always 都念、never 都不念
 	"caretChar": False,  # 按上下左右、Home、End 時念游標所在的字（上下鍵不念整行）
 	"echoChars": False,  # 邊打邊念：打好的字、單字
 	"echoSentences": False,  # 打完一句再念
@@ -149,6 +152,8 @@ def cleanSettings(got, base=None):
 				c[k] = v
 	for k, (lo, hi) in LIMITS.items():
 		c[k] = min(hi, max(lo, c[k]))
+	if c["mathCaps"] not in mathspeech.CAPITALS:
+		c["mathCaps"] = DEFAULTS["mathCaps"]
 	return c
 
 
@@ -268,6 +273,7 @@ class Controller(wx.Frame):
 	def __init__(self):
 		super().__init__(None, title=APP_NAME, style=wx.FRAME_NO_TASKBAR)
 		self.settings = loadSettings()
+		mathspeech.capitals = self.settings["mathCaps"]
 		self._settingsMtime = self._mtime()
 		self.history = []
 		self.browseIndex = None
@@ -334,6 +340,7 @@ class Controller(wx.Frame):
 		# 目前顯示的那一則、它的位置、是不是一個詞一個詞加上去的
 		self._player = False
 		self._capPolledAt = self._capAt = 0.0
+		self.voice.pitch = self.settings["capsPitch"]
 		self.capVoice = captions.Speaker()
 		self._capSpeaking = False  # 現在念的是字幕
 		self._capSaid = ""  # 念的是哪一句（大字可能已經換到下一句了）
@@ -444,7 +451,8 @@ class Controller(wx.Frame):
 		text = self._clean(res.text)
 		if not res.spans:
 			return text
-		lead = len(self._cleanCaret(res.text, len(res.text))[0]) - len(text)  # _clean 去掉開頭的空白
+		body = self._cleanCaret(res.text, 0)[0]
+		lead = len(body) - len(body.lstrip())  # _clean 去掉開頭的空白（數學式後面的空白在結尾，不能算進來）
 		return self._mathsIn(text, res, lead)
 
 	def _mathsIn(self, text, res, lead=0):
@@ -1553,6 +1561,21 @@ class Controller(wx.Frame):
 		self.chars.reset()
 		self._toggleEcho("caretChar", "方向鍵念字：開", "方向鍵念字：關")
 
+	def cmd_mathCaps(self):
+		"""數學式的大寫字母念不念「大寫」：自動 → 一律念 → 一律不念（存進設定）。"""
+		c = self.settings
+		i = (mathspeech.CAPITALS.index(c["mathCaps"]) + 1) % len(mathspeech.CAPITALS)
+		c["mathCaps"] = mathspeech.capitals = mathspeech.CAPITALS[i]
+		saveSettings(c)
+		self._settingsMtime = self._mtime()
+		self._probed = None  # 滑鼠指著的那一行重抓，念法才會換
+		text = "數學式的大寫：" + ("自動", "一律念", "一律不念")[i]
+		if self.active and not self.locked:
+			self._show(text)
+		self._stopEcho()
+		if self.voice.ok:
+			self._sayEcho(typeecho.SENTENCE, text)
+
 	def _toggleEcho(self, key, on, off):
 		c = self.settings
 		c[key] = not c[key]
@@ -1731,6 +1754,8 @@ class Controller(wx.Frame):
 		if m != self._settingsMtime:
 			self._settingsMtime = m
 			self.settings = loadSettings()
+			mathspeech.capitals = self.settings["mathCaps"]
+			self.voice.pitch = self.settings["capsPitch"]
 			self.voice.configure(self.settings["voice"], self.settings["rate"], english=self.settings["voiceEnglish"])
 			self._registerHotkeys()
 			if self.settings["zhuyin"]:
@@ -1764,6 +1789,8 @@ class Controller(wx.Frame):
 
 	def _applySettings(self):
 		c = self.settings
+		mathspeech.capitals = c["mathCaps"]
+		self.voice.pitch = c["capsPitch"]
 		saveSettings(c)
 		self._settingsMtime = self._mtime()
 		self.voice.configure(c["voice"], c["rate"], english=c["voiceEnglish"])

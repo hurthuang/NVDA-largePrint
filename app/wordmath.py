@@ -21,6 +21,7 @@ import comtypes.client
 import comtypes.client.dynamic
 
 import eqfield
+import language
 import mathspeech
 import superscript
 import symbolfont
@@ -41,10 +42,10 @@ _xsl = {}
 
 
 class Found:
-	"""一個數學式。mathml；rects：在畫面上的位置；window、range：之後再量位置用。"""
+	"""一個數學式。mathml；rects：在畫面上的位置；window、range：之後再量位置用；lang：旁邊的字是什麼語言。"""
 
-	def __init__(self, window, rng, mathml, rects):
-		self.window, self.range, self.mathml, self.rects = window, rng, mathml, rects
+	def __init__(self, window, rng, mathml, rects, lang="zh"):
+		self.window, self.range, self.mathml, self.rects, self.lang = window, rng, mathml, rects, lang
 
 	def where(self):
 		"""現在在畫面上的位置（捲動之後）；看不到是 []。"""
@@ -170,7 +171,26 @@ def _found(window, rng, convert):
 	except Exception:  # 檔案裡的資料什麼都可能有：這一個讀不懂就照原本的方式讀
 		log.info("cannot convert an equation", exc_info=True)
 		return None
-	return Found(window, rng, mathml, _rects(window, rng)) if mathml else None
+	if not mathml:
+		return None
+	try:
+		lang = _langOf(rng.Paragraphs.Item(1).Range.Text)
+	except ERRORS:
+		lang = "zh"
+	return Found(window, rng, mathml, _rects(window, rng), lang)
+
+
+def _langOf(text):
+	"""這一段是什麼語言。欄位代碼（EMBED Equation…）不算字。"""
+	text = text or ""
+	while True:
+		less = _CODE.sub(" ", text)
+		if less == text:
+			return language.of(text)
+		text = less
+
+
+_CODE = re.compile("\x13[^\x13\x14\x15]*\x14?|\x15")
 
 
 def atPoint(x, y, whole=False):
@@ -281,7 +301,32 @@ def withScripts(hwnd, tp, rng, text, spans=()):
 	stop = start - rng.CompareEndpoints(0, rng, 1)
 	if stop <= start:
 		return None
-	return superscript.forRange(_window(hwnd)[0].Document.Range(start, stop), text, spans)
+	got = superscript.forRange(_window(hwnd)[0].Document.Range(start, stop), text, spans)
+	return _foreignScripts(text, spans, got) if got else None
+
+
+def _foreignScripts(text, spans, got):
+	"""英文、其他語言裡的上標、下標：大字照樣縮小抬高，念的照原本的字，不插中文「的平方」。"""
+	keep = language.foreign(language.mask(text, [(a, b) for a, b, _m in spans]))
+	if not keep:
+		return got
+	said, marks, where = got
+	out, new, at, p = [], [], [], 0
+	for a, b, m in marks + [(len(said), len(said), None)]:
+		out += said[p:a]
+		at += where[p:a]
+		raw = said[a:b]
+		i = where[a] if a < len(where) else len(text)
+		if isinstance(m, tuple) and any(x <= i < y for x, y in keep):
+			raw = "".join(c for c, _v in m)
+			at += range(i, i + len(raw))
+		else:
+			at += where[a:b]
+		if m is not None:
+			new.append((len(out), len(out) + len(raw), m))
+		out += raw
+		p = b
+	return "".join(out), new, at
 
 
 class _Para:
@@ -290,6 +335,7 @@ class _Para:
 	def __init__(self, doc, para):
 		self.doc, self.para, self.at = doc, para, time.monotonic()
 		self.items, self._xml, self._marks = [], None, None
+		self.lang = _langOf(para.text)
 		rng = doc.Range(para.start, para.end)
 		count = rng.OMaths.Count
 		self.omml = count > 0
@@ -343,7 +389,7 @@ class _Para:
 		except Exception:  # 檔案裡的資料什麼都可能有
 			log.info("cannot convert an equation", exc_info=True)
 			mathml = None
-		self.items.append(_Item(start, end, mathml and mathspeech.speech(mathml) or "數學式", mathml))
+		self.items.append(_Item(start, end, mathml and mathspeech.speech(mathml, self.lang) or "數學式", mathml))
 
 	def _oles(self):
 		"""這一段每個數學式物件的資料，照順序。一次問 Word，不用一個一個問。"""
@@ -404,7 +450,7 @@ def _oleMath(data):
 
 
 def _paraOf(doc, hwnd, para):
-	key = hwnd, para.start, para.text
+	key = hwnd, para.start, para.text, mathspeech.capitals  # 念不念「大寫」改了要重念
 	got = _paras.get(key)
 	if got is None or time.monotonic() - got.at > KEEP_S:
 		if len(_paras) > 40:
